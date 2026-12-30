@@ -45,6 +45,7 @@ def main():
                                   "rooms": 3, "media_bytes": (30 - d) * 1_900_000,
                                   "calls_peak": 1 + d % 4 if d % 7 else 0, "call_participants_peak": (2 + d % 4) * (2 if d % 5 else 1) if d % 7 else 0})
     panel.checks.daily()
+    store.set("signup_locked", False)
     store.add_invite("OLDTOKEN1234", "@admin:" + fake.server, "Mary's neighbour")
     store.log("@admin:" + fake.server, "Made an invite", "OLDT…", "1 use(s), 7 days, for Mary's neighbour")
     httpd = serve(panel)

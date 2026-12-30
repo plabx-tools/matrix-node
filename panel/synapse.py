@@ -6,10 +6,11 @@ import urllib.request
 
 
 class SynapseError(Exception):
-    def __init__(self, status: int, errcode: str, message: str):
+    def __init__(self, status: int, errcode: str, message: str, body: dict | None = None):
         super().__init__(message)
         self.status = status
         self.errcode = errcode
+        self.body = body or {}
 
 
 def q(s: str) -> str:
@@ -43,7 +44,7 @@ class Synapse:
                 err = json.loads(e.read() or b"{}")
             except ValueError:
                 err = {}
-            raise SynapseError(e.code, err.get("errcode", ""), err.get("error") or f"Synapse said {e.code}") from None
+            raise SynapseError(e.code, err.get("errcode", ""), err.get("error") or f"Synapse said {e.code}", err) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             raise SynapseError(502, "PANEL_UNREACHABLE", f"Can't reach Synapse at {self.base}: {getattr(e, 'reason', e)}") from None
 
@@ -74,6 +75,20 @@ class Synapse:
 
     def is_admin(self, user_id: str) -> bool:
         return bool(self.get(f"/_synapse/admin/v1/users/{q(user_id)}/admin").get("admin"))
+
+    def signup_rule(self) -> str:
+        """How Synapse lets new people register, read from the flows it offers (nothing is created):
+        "invite" (a registration token is always needed), "open" (some way in needs no token), "off" or "unknown"."""
+        try:
+            Synapse(self.base, None, self.timeout).call("POST", "/_matrix/client/v3/register", {"initial_device_display_name": "matrix-panel check"})
+            return "open"  # 200 with no auth at all would mean anyone can register
+        except SynapseError as e:
+            if e.status == 403:
+                return "off"
+            flows = e.body.get("flows") if e.status == 401 else None
+            if not flows:
+                return "unknown"
+            return "invite" if all("m.login.registration_token" in f.get("stages", []) for f in flows) else "open"
 
     # ---- paging helper ----
 

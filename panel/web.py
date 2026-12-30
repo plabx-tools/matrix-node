@@ -151,7 +151,7 @@ class Panel:
             "rooms": rooms,
             "active_week": snaps[-1]["active_week"] if snaps else None,
             "media_bytes": snaps[-1]["media_bytes"] if snaps else None,
-            "signup_locked": self.store.get("signup_locked", False),
+            "signup_locked": self.store.signup_locked(),
             "valid_invites": len(invites),
             "disks": disks,
             "unencrypted_rooms": len(unencrypted),
@@ -160,10 +160,20 @@ class Panel:
                 "text": f"{len(unencrypted)} room(s) aren't end-to-end encrypted: {', '.join(unencrypted[:3])}. "
                         "Set encryption_enabled_by_default_for_room_type: all in homeserver.yaml so new rooms always are, "
                         "and ask the people in these rooms to tap Turn on in PeerChat.",
-            }] if unencrypted else []) + call_notices,
+            }] if unencrypted else []) + self.rule_notices(s) + call_notices,
             "calls": calls,
             "last_daily": self.store.get("last_daily"),
         }
+
+    def rule_notices(self, s: Synapse) -> list[dict]:
+        rule = self.signup_rule(s)
+        if rule == "open":
+            return [{"level": "bad", "text": "Anyone can sign up without an invite. Set enable_registration: true and "
+                     "registration_requires_token: true in homeserver.yaml, then restart Synapse."}]
+        if rule == "off":
+            return [{"level": "warn", "text": "Synapse has sign-up turned off, so invites can't be used. To join by invite, set "
+                     "enable_registration: true and registration_requires_token: true in homeserver.yaml."}]
+        return []
 
     @staticmethod
     def unencrypted_rooms(s: Synapse, cap: int = 20000) -> list[str]:
@@ -199,9 +209,22 @@ class Panel:
 
     # ---- sign-up ----
 
+    def signup_rule(self, s: Synapse) -> str:
+        """Cached for 10 minutes: Synapse rate-limits registration attempts."""
+        cached = getattr(self, "_rule", None)
+        if cached and now_ms() - cached[0] < 600_000:
+            return cached[1]
+        rule = s.signup_rule()
+        self._rule = (now_ms(), rule)
+        return rule
+
     def signup(self, sess, s, body, query):
         tokens = s.get("/_synapse/admin/v1/registration_tokens").get("registration_tokens", [])
         notes = self.store.invite_notes()
+        used_by = {}
+        for uid, row in self.store.invite_uses().items():
+            if row["token"]:
+                used_by.setdefault(row["token"], []).append(uid)
         t = now_ms()
         out = []
         for tok in tokens:
@@ -209,9 +232,11 @@ class Panel:
             used_up = tok.get("uses_allowed") is not None and tok.get("completed", 0) >= tok["uses_allowed"]
             expired = tok.get("expiry_time") is not None and tok["expiry_time"] < t
             out.append({**tok, "note": n.get("note"), "made_by": n.get("admin"), "made_at": n.get("ts"),
+                        "used_by": sorted(used_by.get(tok["token"], [])),
                         "state": "used" if used_up else "expired" if expired else "valid", "link": self.invite_link(tok["token"])})
         out.sort(key=lambda x: (x["state"] != "valid", -(x.get("made_at") or 0)))
-        return {"locked": self.store.get("signup_locked", False), "invites": out}
+        return {"locked": self.store.signup_locked(), "auto_relock": self.store.auto_relock(),
+                "rule": self.signup_rule(s), "invites": out}
 
     def set_lock(self, sess, s, body, query):
         locked = bool(body.get("locked"))
@@ -220,8 +245,14 @@ class Panel:
         removed = self.checks.enforce_lock() if locked else 0
         return {"locked": locked, "removed": removed}
 
+    def signup_settings(self, sess, s, body, query):
+        on = bool(body.get("auto_relock"))
+        self.store.set("auto_relock", on)
+        self.store.log(sess["user_id"], "Turned on locking sign-up again after the last invite" if on else "Turned off locking sign-up again after the last invite")
+        return {"auto_relock": on}
+
     def new_invite(self, sess, s, body, query):
-        if self.store.get("signup_locked", False):
+        if self.store.signup_locked():
             raise ApiError(409, "Sign-up is locked. Open it first.")
         uses = int(body.get("uses") or 1)
         days = int(body.get("days") or 7)
@@ -275,13 +306,18 @@ class Panel:
         u.pop("threepids", None)
         u.pop("external_ids", None)
         u["is_me"] = uid == sess["user_id"]
+        u["removing"] = uid in self.store.get("removals", {})
+        use = self.store.invite_uses().get(uid)
+        if use:
+            note = self.store.invite_notes().get(use["token"] or "", {}).get("note")
+            u["joined_with"] = {"invite": use["token"][:4] + "…", "note": note} if use["token"] else {"by_hand": True}
         return u
 
     def user_action(self, sess, s, body, query, uid):
         uid = self.user_id(uid)
         action = body.get("action")
         me = sess["user_id"]
-        if uid == me and action in ("unadmin", "lock", "suspend", "deactivate"):
+        if uid == me and action in ("unadmin", "lock", "suspend", "deactivate", "remove"):
             raise ApiError(400, "You can't do that to your own account.")
         base = f"/_synapse/admin/v2/users/{q(uid)}"
         result = {}
@@ -299,6 +335,10 @@ class Panel:
                 raise ApiError(400, "Type the full user ID to confirm.")
             s.post(f"/_synapse/admin/v1/deactivate/{q(uid)}", {"erase": True})
             what = "Deactivated account"
+        elif action == "remove":
+            if body.get("confirm") != uid:
+                raise ApiError(400, "Type the full user ID to confirm.")
+            return self.remove_user(sess, s, uid, bool(body.get("delete_messages")), bool(body.get("delete_files")))
         elif action == "reset_password":
             password = secrets.token_urlsafe(12)
             s.post(f"/_synapse/admin/v1/reset_password/{q(uid)}", {"new_password": password, "logout_devices": True})
@@ -312,6 +352,38 @@ class Panel:
             raise ApiError(400, "Unknown action.")
         self.store.log(me, what, uid)
         return result
+
+    def remove_user(self, sess, s: Synapse, uid: str, delete_messages: bool, delete_files: bool) -> dict:
+        """Removes someone for good: locked straight away (signed out everywhere), then their messages and files deleted
+        if asked, then deactivated and erased. Their username can never be used again."""
+        me = sess["user_id"]
+        redact_id = None
+        if delete_messages:
+            try:  # must start while they're still in their rooms; Synapse 1.116 or newer
+                redact_id = s.post(f"/_synapse/admin/v1/user/{q(uid)}/redact", {"rooms": [], "reason": "Removed by a server admin"}).get("redact_id")
+            except SynapseError as e:
+                if e.status in (400, 404) and e.errcode in ("M_UNRECOGNIZED", ""):
+                    raise ApiError(409, "This Synapse can't delete someone's messages (it needs 1.116 or newer). "
+                                        "Untick “Delete their messages” to remove the account anyway.")
+                raise
+        s.put(f"/_synapse/admin/v2/users/{q(uid)}", {"locked": True})
+        files = 0
+        if delete_files:
+            for _ in range(200):  # 100 at a time
+                r = s.delete(f"/_synapse/admin/v1/users/{q(uid)}/media")
+                files += r.get("total", 0)
+                if not r.get("total"):
+                    break
+        pending = self.store.get("removals", {})
+        pending[uid] = {"ts": now_ms(), "admin": me, "redact_id": redact_id}
+        self.store.set("removals", pending)
+        self.store.log(me, "Started removing from the network", uid,
+                       ", ".join(x for x in ("deleting messages" if delete_messages else "", f"{files} file(s) deleted" if delete_files else "") if x) or None)
+        for _ in range(10):  # usually quick; otherwise the background checks finish it
+            if uid in self.checks.finish_removals(s):
+                return {"removed": True, "files": files}
+            time.sleep(0.5)
+        return {"removed": False, "files": files}
 
     def create_user(self, sess, s, body, query):
         local = str(body.get("localpart", "")).strip().lower()
@@ -328,6 +400,7 @@ class Panel:
         s.put(f"/_synapse/admin/v2/users/{q(uid)}", {
             "password": password, "displayname": str(body.get("displayname") or local)[:80], "admin": bool(body.get("admin")),
         })
+        self.store.add_invite_use(uid, None)
         self.store.log(sess["user_id"], "Created account", uid, "admin" if body.get("admin") else None)
         return {"user_id": uid, "password": password}
 
@@ -464,6 +537,7 @@ ROUTES = [
     ("GET", r"/api/overview", "overview"),
     ("GET", r"/api/signup", "signup"),
     ("POST", r"/api/signup/lock", "set_lock"),
+    ("POST", r"/api/signup/settings", "signup_settings"),
     ("POST", r"/api/invites", "new_invite"),
     ("DELETE", r"/api/invites/([^/]+)", "cancel_invite"),
     ("GET", r"/api/invites/([^/]+)/qr", "invite_qr"),

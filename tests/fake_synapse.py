@@ -27,6 +27,9 @@ class FakeSynapse:
         self.notices = []
         self.blocked_rooms = set()
         self.calls = []
+        self.signup_rule = "invite"  # "invite", "open" or "off": how /register answers
+        self.redactions = {}  # redact id -> {"user": ..., "status": ...}
+        self.media_by_user = {}  # user id -> number of files
         # Calls (MatrixRTC): the Synapse features Element Call needs, TURN, and where .well-known points.
         self.rtc_features = {"org.matrix.msc4140": True, "org.matrix.msc3266": True, "org.matrix.msc4222": True}
         self.turn_uris = ["turn:turn.example.org:3478?transport=udp", "turns:turn.example.org:5349?transport=tcp"]
@@ -100,6 +103,16 @@ class FakeSynapse:
     def stop(self):
         self.httpd.shutdown()
 
+    def register(self, local: str, token: str) -> str:
+        """Someone signs up with an invite (what PeerChat does)."""
+        uid = f"@{local}:{self.server}"
+        self.users[uid] = {"name": uid, "displayname": local, "admin": False, "deactivated": False, "locked": False, "suspended": False,
+                           "is_guest": False, "user_type": None, "shadow_banned": False, "erased": False,
+                           "creation_ts": now(), "last_seen_ts": now(), "avatar_url": None}
+        self.devices[uid] = []
+        self.reg_tokens[token]["completed"] += 1
+        return uid
+
     # ---- endpoints ----
 
     def handle(self, method, path, qs, body, who):
@@ -120,6 +133,13 @@ class FakeSynapse:
             if self.rtc_service_url:
                 wk["org.matrix.msc4143.rtc_foci"] = [{"type": "livekit", "livekit_service_url": self.rtc_service_url}]
             return 200, wk
+        if path == "/_matrix/client/v3/register" and method == "POST":
+            if self.signup_rule == "off":
+                return err(403, "M_FORBIDDEN", "Registration has been disabled")
+            flows = [{"stages": ["m.login.registration_token", "m.login.dummy"]}]
+            if self.signup_rule == "open":
+                flows.append({"stages": ["m.login.dummy"]})
+            return 401, {"session": "s", "flows": flows, "params": {}}
         if path == "/_matrix/key/v2/server":
             return 200, {"verify_keys": {"ed25519:a_x": {"key": "x"}}, "valid_until_ts": now() + 5 * DAY}
         if not who:
@@ -149,6 +169,8 @@ class FakeSynapse:
             if qs.get("deactivated") != "true":
                 items = [u for u in items if not u["deactivated"]]
             frm, limit = int(qs.get("from", 0)), int(qs.get("limit", 100))
+            if qs.get("order_by") == "creation_ts":
+                items.sort(key=lambda u: u["creation_ts"] * (1000 if u["creation_ts"] < 100_000_000_000 else 1), reverse=qs.get("dir") == "b")
             page = items[frm:frm + limit]
             out = {"users": [dict(u) for u in page], "total": len(items)}
             if frm + limit < len(items):
@@ -188,7 +210,22 @@ class FakeSynapse:
         m = re.match(r"^/_synapse/admin/v1/deactivate/(@[^/]+)$", path)
         if m:
             self.users[m[1]]["deactivated"] = True
+            self.users[m[1]]["erased"] = bool(body.get("erase"))
             return 200, {"id_server_unbind_result": "success"}
+        m = re.match(r"^/_synapse/admin/v1/user/(@[^/]+)/redact$", path)
+        if m:
+            rid = "r" + str(len(self.redactions) + 1)
+            self.redactions[rid] = {"user": m[1], "status": "active"}
+            return 200, {"redact_id": rid}
+        m = re.match(r"^/_synapse/admin/v1/user/redact_status/(.+)$", path)
+        if m:
+            r = self.redactions.get(m[1])
+            return (200, {"status": r["status"], "failed_redactions": {}}) if r else err(404, "M_NOT_FOUND", "No such redaction")
+        m = re.match(r"^/_synapse/admin/v1/users/(@[^/]+)/media$", path)
+        if m and method == "DELETE":
+            n = min(100, self.media_by_user.get(m[1], 0))
+            self.media_by_user[m[1]] = self.media_by_user.get(m[1], 0) - n
+            return 200, {"deleted_media": ["m%d" % i for i in range(n)], "total": n}
         m = re.match(r"^/_synapse/admin/v1/reset_password/(@[^/]+)$", path)
         if m:
             self.passwords[m[1]] = body["new_password"]

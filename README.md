@@ -13,8 +13,8 @@ the PeerChat servers. **For admins only: never expose it to the internet.**
 | Page | |
 |---|---|
 | Overview | People, weekly activity, rooms, sign-up state, media stored, disk space, and notices such as security updates and unreachable servers. |
-| Sign-up & invites | Open or **lock** sign-up. Make invites (1–500 uses, 1–365 days, with a private note), shown as a printable QR card for PeerChat. Cancel invites. While locked, a watchdog removes any invite within 30 seconds, including one made from the PeerChat app. |
-| Users | Search; per person: make or remove admin, lock, suspend, reset password, deactivate (type the ID to confirm), devices, rooms and storage; create an account by hand. |
+| Sign-up & invites | Sign-up **starts locked**: nobody can join a new server until you open it. Make one invite per person (1 use, a few days, a private note saying who it's for), shown as a printable QR card for PeerChat. When someone joins, the panel matches their account to the invite they used ("Joined as"), and by default **locks sign-up again** once no invites are left. Cancel invites. While locked, a watchdog removes any invite within 30 seconds, including one made from the PeerChat app. The Overview warns in red if Synapse would let anyone sign up without an invite. |
+| Users | Search; per person: make or remove admin, reset password, devices, rooms and storage; create an account by hand. **Not following the rules?** Mute (can read, can't post; needs `msc3823_account_suspension`), Ban (locked out until you unban; nothing deleted), or **Remove from the network**: signed out at once, optionally every message and uploaded file deleted, then the account is closed and erased and the username can never be reused (type the ID to confirm). |
 | Rooms | Member counts and encryption (never content); block or delete. The Overview warns about any room that isn't end-to-end encrypted. |
 | Reports | Reported messages: reporter, author, reason; dismiss. |
 | Announcements | A server notice to everyone or one person. Needs `server_notices` set up in `homeserver.yaml`. |
@@ -27,7 +27,8 @@ the PeerChat servers. **For admins only: never expose it to the internet.**
 
 Not yet (phase 2): editing `homeserver.yaml` from the panel (blocking servers, upload limits), refused federation
 attempts from the Synapse log, and two-factor sign-in. Synapse's API doesn't record which invite each person
-used, so "who brought whom" isn't available. The invite notes stand in for it.
+used, so the panel works it out: every 30 seconds it notices an invite's use count going up and ties the new
+account to it. With one-person invites that's exact. Accounts made before the panel was watching aren't matched.
 
 ## Running it
 
@@ -98,7 +99,10 @@ are re-checked hourly.
 - The session cookie is `HttpOnly` and `SameSite=Strict`. Every change needs the page's own header and a matching origin.
 - A strict Content-Security-Policy: no inline scripts or styles, nothing loaded from elsewhere, no framing.
 - Dangerous actions ask first. Deactivating, deleting rooms and deleting media make you type to confirm, and everything is logged.
-- You can't lock, suspend, deactivate or remove admin from your own account.
+- You can't ban, mute, remove or remove admin from your own account.
+- Deleting someone's messages uses Synapse's redaction admin API (Synapse 1.116 or newer). It runs in the background,
+  while they're still in their rooms; the account is closed when it finishes, or after 6 hours. Needs
+  `PANEL_ADMIN_TOKEN_FILE` (or someone signed in) for the background part.
 
 ## Development
 

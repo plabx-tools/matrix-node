@@ -207,8 +207,15 @@ VIEWS.signup = async () => {
   const s = await api("GET", "/api/signup");
   const result = h("div", {});
   const uses = h("input", { type: "number", min: 1, max: 500, value: 1, class: "w6", "aria-label": "Uses" });
-  const days = h("input", { type: "number", min: 1, max: 365, value: 7, class: "w6", "aria-label": "Days" });
-  const note = h("input", { class: "grow", placeholder: "Who is it for? (only you see this)", maxlength: 120, "aria-label": "Note" });
+  const days = h("input", { type: "number", min: 1, max: 365, value: 3, class: "w6", "aria-label": "Days" });
+  const note = h("input", { class: "grow", placeholder: "Who is it for? e.g. Mary Lopez (only admins see this)", maxlength: 120, "aria-label": "Who is it for" });
+  const relock = h("input", { type: "checkbox", checked: s.auto_relock, id: "relock",
+    onchange: async () => { try { await api("POST", "/api/signup/settings", { auto_relock: relock.checked }); toast(relock.checked ? "Sign-up will lock again after the last invite" : "Sign-up stays open until you lock it"); } catch (e) { toast(e.message, true); relock.checked = !relock.checked; } } });
+  const rule = {
+    open: h("div", { class: "notice bad" }, "Synapse lets anyone sign up without an invite. Set enable_registration: true and registration_requires_token: true in homeserver.yaml, then restart Synapse. Until then this lock can't keep people out."),
+    off: h("div", { class: "notice warn" }, "Synapse has sign-up turned off, so nobody can join, even with an invite. To join by invite, set enable_registration: true and registration_requires_token: true in homeserver.yaml."),
+    unknown: h("div", { class: "notice warn" }, "Couldn't tell how Synapse handles sign-up. Check that homeserver.yaml has registration_requires_token: true."),
+  }[s.rule] || null;
 
   const invite = (link, svg, label) => h("div", { class: "box print-card invite-card" }, svgImg(svg, "Invite QR code"),
     h("div", {}, h("h2", {}, "PeerChat invite"), label ? h("p", {}, label) : null,
@@ -220,6 +227,7 @@ VIEWS.signup = async () => {
 
   return h("div", {},
     h("h1", {}, "Sign-up & invites"),
+    rule,
     h("div", { class: "box" },
       h("div", { class: "switch" }, "Sign-up is ", h("span", { class: "big-state " + (s.locked ? "locked" : "open") }, s.locked ? "locked" : "open"),
         h("button", {
@@ -230,9 +238,13 @@ VIEWS.signup = async () => {
             try { const r = await api("POST", "/api/signup/lock", { locked: lock }); toast(lock ? `Sign-up locked. ${r.removed} invite(s) removed.` : "Sign-up is open"); render(); } catch (e) { toast(e.message, true); }
           },
         }, s.locked ? "Open sign-up" : "Lock sign-up")),
-      h("p", { class: "muted small" }, "People can only join with an invite. Locked means no invite works at all.")),
+      h("p", { class: "muted small" }, s.locked
+        ? "Nobody can join. Sign-up starts locked on a new server. Open it when you're ready to invite someone."
+        : "Only people with an invite can join. Make one invite per person, for one use, so only that person can join."),
+      h("label", { class: "check small", for: "relock" }, relock, "Lock sign-up again by itself once every invite is used, expired or cancelled")),
     s.locked ? null : h("div", { class: "box no-print" },
       h("h2", {}, "Make an invite"),
+      h("p", { class: "muted small" }, "Give it only to the person it's for, and keep it to one use and a few days. When they join, their account shows up next to the invite below."),
       h("div", { class: "row" }, h("span", {}, "For"), uses, h("span", {}, "person(s), valid for"), days, h("span", {}, "days")),
       h("div", { class: "row" }, note,
         h("button", {
@@ -259,10 +271,12 @@ VIEWS.signup = async () => {
 
 function inviteTable(invites, result, invite) {
   if (!invites.length) return h("p", { class: "muted" }, "No invites yet.");
-  return table(["Invite", "For", "Used", "Expires", "State", ""], invites.map((t) => h("tr", {},
+  return table(["Invite", "For", "Used", "Joined as", "Expires", "State", ""], invites.map((t) => h("tr", {},
     h("td", { class: "mono" }, t.token.slice(0, 6) + "…"),
     h("td", {}, t.note || h("span", { class: "muted" }, "—"), t.made_by ? h("div", { class: "muted small" }, "by " + t.made_by) : null),
     h("td", {}, `${t.completed} of ${t.uses_allowed ?? "∞"}`, t.pending ? h("div", { class: "muted small" }, `${t.pending} signing up now`) : null),
+    h("td", { class: "small" }, t.used_by.length ? t.used_by.map((u) => h("div", {}, h("a", { href: "#/user/" + encodeURIComponent(u) }, u)))
+      : t.completed ? h("span", { class: "muted" }, "before the panel was watching") : h("span", { class: "muted" }, "—")),
     h("td", {}, t.expiry_time ? fmt.day(t.expiry_time) : "never"),
     h("td", {}, tag(t.state, t.state === "valid" ? "ok" : "")),
     h("td", {}, t.state === "valid" ? h("div", { class: "row" },
@@ -273,7 +287,7 @@ function inviteTable(invites, result, invite) {
 VIEWS.users = async () => {
   const params = new URLSearchParams(location.hash.split("?")[1] || "");
   const search = h("input", { class: "grow", placeholder: "Search by name or username", value: params.get("search") || "", "aria-label": "Search" });
-  const show = h("select", { "aria-label": "Show" }, ["active", "locked", "deactivated"].map((v) => h("option", { value: v, selected: params.get("show") === v }, v === "active" ? "Active accounts" : v === "locked" ? "Locked" : "Deactivated")));
+  const show = h("select", { "aria-label": "Show" }, ["active", "locked", "deactivated"].map((v) => h("option", { value: v, selected: params.get("show") === v }, v === "active" ? "Active accounts" : v === "locked" ? "Banned" : "Removed")));
   const list = h("div", {});
   let from = "0";
   const load = async (append) => {
@@ -281,7 +295,7 @@ VIEWS.users = async () => {
     const r = await api("GET", "/api/users?" + q);
     const rows = r.users.map((u) => h("tr", { class: "click", onclick: () => { location.hash = "#/user/" + encodeURIComponent(u.name); } },
       h("td", {}, u.displayname || h("span", { class: "muted" }, "(no name)"), h("div", { class: "mono muted" }, u.name)),
-      h("td", {}, u.admin ? tag("admin", "ok") : null, u.locked ? tag("locked", "bad") : null, u.deactivated ? tag("deactivated", "bad") : null, u.user_type ? tag(u.user_type) : null),
+      h("td", {}, u.admin ? tag("admin", "ok") : null, u.locked ? tag("banned", "bad") : null, u.suspended ? tag("muted", "warn") : null, u.deactivated ? tag("removed", "bad") : null, u.user_type ? tag(u.user_type) : null),
       h("td", {}, fmt.day(u.creation_ts)),
       h("td", {}, fmt.ago(u.last_seen_ts))));
     if (!append) list.replaceChildren(h("p", { class: "muted small" }, `${fmt.num(r.total)} account(s)`), table(["Person", "", "Joined", "Last seen"], rows));
@@ -298,6 +312,29 @@ VIEWS.users = async () => {
     h("p", { class: "muted small" }, "Most people should join with an invite. Create an account by hand only for someone who can't."),
     h("div", { class: "row" }, search, show), list);
 };
+
+function removeUser(uid, act) {
+  const msgs = h("input", { type: "checkbox", id: "rm-msgs", checked: true });
+  const files = h("input", { type: "checkbox", id: "rm-files", checked: true });
+  const field = h("input", { placeholder: uid, "aria-label": `Type ${uid}` });
+  const go = h("button", { class: "danger", onclick: () => {
+    if (field.value.trim() !== uid) { field.focus(); return; }
+    d.close();
+    act("remove", { confirm: uid, delete_messages: msgs.checked, delete_files: files.checked });
+  } }, "Remove for good");
+  const d = h("dialog", {},
+    h("h2", {}, "Remove from the network?"),
+    h("p", {}, "They're signed out everywhere straight away. Then their account is closed and erased: name and photo removed, left every room, and the username can never be used again. This can't be undone."),
+    h("label", { class: "check", for: "rm-msgs" }, msgs, "Delete their messages from every room"),
+    h("label", { class: "check", for: "rm-files" }, files, "Delete the photos and files they uploaded"),
+    h("p", { class: "muted small" }, "Leave these unticked if you may need them as evidence. Deleting messages needs Synapse 1.116 or newer."),
+    h("label", {}, `Type ${uid} to confirm`), field,
+    h("div", { class: "dialog-buttons" }, h("button", { onclick: () => d.close() }, "Cancel"), go));
+  d.addEventListener("close", () => setTimeout(() => d.remove(), 50));
+  document.body.append(d);
+  d.showModal();
+  field.focus();
+}
 
 async function createUser() {
   const local = await confirmBox({ title: "Create an account", text: "A password is made for you and shown once.", ok: "Next", input: { label: "Username (lower-case, no spaces)", placeholder: "mary" } });
@@ -316,6 +353,7 @@ VIEWS.user = async (uid) => {
     try {
       const r = await api("POST", `/api/users/${encodeURIComponent(uid)}/action`, { action, ...extra });
       if (r.password) showSecret("New password", [{ text: "Shown only now. All their devices were signed out." }, { text: r.password, mono: true }]);
+      else if (action === "remove") toast(r.removed ? "Removed from the network" : "Signed out and being removed. It finishes when their messages are deleted.");
       else toast("Done");
       render();
     } catch (e) { toast(e.message, true); }
@@ -325,33 +363,37 @@ VIEWS.user = async (uid) => {
     u.admin
       ? h("button", { disabled: u.is_me, onclick: () => ask("Remove admin?", "They will no longer be able to manage the server.", "unadmin") }, "Remove admin")
       : h("button", { onclick: () => ask("Make admin?", "They will be able to manage the server, including this panel.", "admin") }, "Make admin"),
-    u.locked
-      ? h("button", { onclick: () => act("unlock") }, "Unlock")
-      : h("button", { class: "danger", disabled: u.is_me, onclick: () => ask("Lock this account?", "They are signed out everywhere and can't sign in until you unlock them.", "lock") }, "Lock"),
-    u.suspended
-      ? h("button", { onclick: () => act("unsuspend") }, "Unsuspend")
-      : h("button", { class: "danger", disabled: u.is_me, onclick: () => ask("Suspend this account?", "They can read but can't send messages or join rooms.", "suspend") }, "Suspend"),
     h("button", { onclick: () => ask("Reset their password?", "A new password is made and shown once. All their devices are signed out. A PeerChat user who set a safety phrase will need it changed again in the app.", "reset_password") }, "Reset password"),
-    h("button", {
-      class: "danger", disabled: u.is_me,
-      onclick: async () => {
-        const v = await confirmBox({ title: "Deactivate this account for good?", text: "This can't be undone. Their name and photo are removed and they can never sign in again.", ok: "Deactivate", danger: true, typed: uid });
-        if (v) act("deactivate", { confirm: uid });
-      },
-    }, "Deactivate"),
   ];
+  const rules = u.deactivated || u.removing || u.is_me ? null : h("div", { class: "box mt" },
+    h("h2", {}, "Not following the rules?"),
+    h("p", { class: "muted small" }, "Start with the mildest step that works. Everything here is logged."),
+    h("div", { class: "row" },
+      u.suspended
+        ? h("button", { onclick: () => act("unsuspend") }, "Unmute")
+        : h("button", { class: "danger", onclick: () => ask("Mute this person?", "They stay signed in and can read, but can't send messages, join rooms or invite anyone until you unmute them. Needs msc3823_account_suspension turned on in homeserver.yaml.", "suspend") }, "Mute"),
+      u.locked
+        ? h("button", { onclick: () => act("unlock") }, "Unban")
+        : h("button", { class: "danger", onclick: () => ask("Ban this person for now?", "Their account is locked: they're signed out on every device and can't sign in until you unban them. Nothing is deleted.", "lock") }, "Ban"),
+      h("button", { class: "danger", onclick: () => removeUser(uid, act) }, "Remove from the network")),
+    h("p", { class: "muted small" }, h("b", {}, "Mute"), " can read but not post. ", h("b", {}, "Ban"), " is locked out until you undo it. ",
+      h("b", {}, "Remove"), " is for good: signed out, optionally their messages and files deleted, then the account is closed and the username can never be used again."));
   return h("div", {},
     h("p", {}, h("a", { href: "#/users" }, "← Users")),
     h("h1", {}, u.displayname || uid),
     h("p", { class: "mono muted" }, uid),
-    h("p", {}, u.admin ? tag("admin", "ok") : null, u.locked ? tag("locked", "bad") : null, u.suspended ? tag("suspended", "warn") : null,
+    h("p", {}, u.admin ? tag("admin", "ok") : null, u.locked ? tag("banned", "bad") : null, u.suspended ? tag("muted", "warn") : null,
       u.deactivated ? tag("deactivated", "bad") : null, u.shadow_banned ? tag("shadow-banned", "warn") : null),
     h("div", { class: "cards" },
       h("div", { class: "card" }, h("div", { class: "num" }, fmt.day(u.creation_ts)), h("div", { class: "label" }, "Joined")),
       h("div", { class: "card" }, h("div", { class: "num" }, fmt.ago(u.last_seen_ts)), h("div", { class: "label" }, "Last seen")),
       h("div", { class: "card" }, h("div", { class: "num" }, fmt.num(u.joined_rooms)), h("div", { class: "label" }, "Rooms")),
       h("div", { class: "card" }, h("div", { class: "num" }, fmt.bytes(u.media_bytes)), h("div", { class: "label" }, `${fmt.num(u.media_count)} uploads`))),
+    u.removing ? h("div", { class: "notice warn" }, "Being removed: their messages are being deleted. The account closes when that's done.") : null,
+    u.joined_with ? h("p", { class: "muted small" }, u.joined_with.by_hand ? "Account made by hand in the panel."
+      : `Joined with invite ${u.joined_with.invite}` + (u.joined_with.note ? ` (for ${u.joined_with.note})` : "")) : null,
     buttons.length ? h("div", { class: "row mt" }, buttons) : null,
+    rules,
     h("h2", {}, "Devices"),
     u.devices.length ? table(["Device", "App", "Last seen", ""], u.devices.map((d) => h("tr", {},
       h("td", {}, d.display_name || "Unnamed", h("div", { class: "mono muted" }, d.device_id)),
@@ -482,7 +524,7 @@ VIEWS.tracking = async () => {
     h("h2", {}, "People and weekly activity"), chart(people, ["users", "active_week"], ["People", "Active this week"]),
     h("h2", {}, "Storage"), chart(people.map((p) => ({ ...p, mb: Math.round((p.media_bytes || 0) / 1048576) })), ["mb"], ["Media (MB)"]),
     calls.length ? [h("h2", {}, "Calls (busiest moment each day)"), chart(calls, ["calls_peak", "call_participants_peak"], ["Calls at once", "People in calls at once"])] : null,
-    h("p", { class: "muted small" }, "Synapse's admin API doesn't record which invite each person used, so who-brought-whom isn't shown. Notes on invites (Sign-up page) help you remember."));
+    h("p", { class: "muted small" }, "Which invite each person joined with is on the Sign-up page (Joined as) and on their own page."));
 };
 
 const LEVEL = { ok: ["pass", "ok"], warn: ["check", "warn"], bad: ["fail", "bad"], info: ["info", ""] };

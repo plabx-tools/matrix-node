@@ -141,11 +141,18 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(o["rooms"], 3)
         self.assertEqual(o["unencrypted_rooms"], 1)
         self.assertTrue(any("encryption_enabled_by_default_for_room_type" in n["text"] for n in o["notices"]))
-        self.assertFalse(o["signup_locked"])
+        self.assertTrue(o["signup_locked"])  # a new panel starts with sign-up locked
+        self.assertFalse(any("without an invite" in n["text"] for n in o["notices"]))
         self.assertEqual(len(o["disks"]), 1)
+
+    def open_signup(self):
+        self.assertEqual(self.c.call("POST", "/api/signup/lock", {"locked": False})[0], 200)
 
     def test_invites_and_lock(self):
         self.login()
+        # Locked from the start: no invite can be made until sign-up is opened.
+        self.assertEqual(self.c.call("POST", "/api/invites", {"uses": 1})[0], 409)
+        self.open_signup()
         status, inv = self.c.call("POST", "/api/invites", {"uses": 1, "days": 7, "note": "Rosa's sister"})
         self.assertEqual(status, 200, inv)
         self.assertTrue(inv["link"].startswith("peerchat://join?s=chat.example.org&code="))
@@ -167,6 +174,7 @@ class PanelTest(unittest.TestCase):
 
     def test_invite_limits(self):
         self.login()
+        self.open_signup()
         self.assertEqual(self.c.call("POST", "/api/invites", {"uses": 0, "days": 7})[0], 200)  # 0 means the default, 1
         self.assertEqual(self.c.call("POST", "/api/invites", {"uses": 1000})[0], 400)
         self.assertEqual(self.c.call("POST", "/api/invites", {"days": 999})[0], 400)
@@ -193,6 +201,81 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(self.c.call("POST", mary, {"action": "deactivate"})[0], 400)
         self.assertEqual(self.c.call("POST", mary, {"action": "deactivate", "confirm": "@mary:chat.example.org"})[0], 200)
         self.assertTrue(self.fake.users["@mary:chat.example.org"]["deactivated"])
+
+    def test_one_person_invite(self):
+        """An invite for one person: their account is matched to it, and sign-up locks again once it's used."""
+        self.login()
+        checks = self.panel.checks
+        s = self.panel.sessions.any_token()
+        from panel.synapse import Synapse
+        syn = Synapse(self.fake.url, s)
+        checks.watch_invites(syn)  # first look: the old used invite belongs to nobody we know
+        self.open_signup()
+        _, inv = self.c.call("POST", "/api/invites", {"uses": 1, "days": 2, "note": "Ana Ruiz"})
+        checks.watch_invites(syn)
+        self.assertFalse(self.panel.store.signup_locked())
+        uid = self.fake.register("ana", inv["token"])
+        r = checks.watch_invites(syn)
+        self.assertEqual(r, {"matched": 1, "relocked": True})
+        self.assertTrue(self.panel.store.signup_locked())
+        _, sg = self.c.call("GET", "/api/signup")
+        self.assertEqual(next(i for i in sg["invites"] if i["token"] == inv["token"])["used_by"], [uid])
+        self.assertEqual([i["used_by"] for i in sg["invites"] if i["token"] == "OLDTOKEN1234"], [[]])
+        _, u = self.c.call("GET", "/api/users/" + uid.replace("@", "%40").replace(":", "%3A"))
+        self.assertEqual(u["joined_with"]["note"], "Ana Ruiz")
+        # Made and used between two looks: still matched, still re-locked.
+        self.open_signup()
+        _, inv2 = self.c.call("POST", "/api/invites", {"uses": 1})
+        self.fake.register("ben", inv2["token"])
+        self.assertEqual(checks.watch_invites(syn), {"matched": 1, "relocked": True})
+        # With auto re-lock off, sign-up stays open.
+        self.open_signup()
+        self.c.call("POST", "/api/signup/settings", {"auto_relock": False})
+        _, inv3 = self.c.call("POST", "/api/invites", {"uses": 1})
+        self.fake.register("cal", inv3["token"])
+        self.assertFalse(checks.watch_invites(syn)["relocked"])
+        self.assertFalse(self.panel.store.signup_locked())
+
+    def test_signup_rule_warnings(self):
+        self.login()
+        _, sg = self.c.call("GET", "/api/signup")
+        self.assertEqual(sg["rule"], "invite")
+        self.fake.signup_rule = "open"
+        self.panel._rule = None
+        _, o = self.c.call("GET", "/api/overview")
+        self.assertTrue(any(n["level"] == "bad" and "without an invite" in n["text"] for n in o["notices"]))
+        self.fake.signup_rule = "off"
+        self.panel._rule = None
+        _, sg = self.c.call("GET", "/api/signup")
+        self.assertEqual(sg["rule"], "off")
+
+    def test_remove_from_network(self):
+        self.login()
+        rosa = "@rosa:chat.example.org"
+        url = "/api/users/%40rosa%3Achat.example.org/action"
+        self.fake.media_by_user[rosa] = 130
+        self.assertEqual(self.c.call("POST", url, {"action": "remove", "confirm": "@rosa"})[0], 400)
+        # Messages are still being deleted: she's banned at once, and the account closes later.
+        status, r = self.c.call("POST", url, {"action": "remove", "confirm": rosa, "delete_messages": True, "delete_files": True})
+        self.assertEqual(status, 200, r)
+        self.assertEqual(r, {"removed": False, "files": 130})
+        self.assertTrue(self.fake.users[rosa]["locked"])
+        self.assertFalse(self.fake.users[rosa]["deactivated"])
+        _, u = self.c.call("GET", "/api/users/%40rosa%3Achat.example.org")
+        self.assertTrue(u["removing"])
+        from panel.synapse import Synapse
+        syn = Synapse(self.fake.url, self.panel.sessions.any_token())
+        self.fake.redactions["r1"]["status"] = "complete"
+        self.assertEqual(self.panel.checks.finish_removals(syn), [rosa])
+        self.assertTrue(self.fake.users[rosa]["deactivated"] and self.fake.users[rosa]["erased"])
+        # Without deleting messages it's done straight away.
+        status, r = self.c.call("POST", "/api/users/%40sam%3Achat.example.org/action", {"action": "remove", "confirm": "@sam:chat.example.org"})
+        self.assertEqual(r, {"removed": True, "files": 0})
+        self.assertTrue(self.fake.users["@sam:chat.example.org"]["deactivated"])
+        _, a = self.c.call("GET", "/api/activity")
+        self.assertIn("Removed from the network", [x["action"] for x in a["items"]])
+        # Not yourself.
+        self.assertEqual(self.c.call("POST", "/api/users/%40admin%3Achat.example.org/action", {"action": "remove", "confirm": "@admin:chat.example.org"})[0], 400)
 
     def test_cant_lock_yourself(self):
         self.login()
@@ -252,9 +335,10 @@ class PanelTest(unittest.TestCase):
 
     def test_activity_log(self):
         self.login()
+        self.open_signup()
         self.c.call("POST", "/api/invites", {"uses": 1})
         _, a = self.c.call("GET", "/api/activity")
-        self.assertEqual([x["action"] for x in a["items"]][:2], ["Made an invite", "Signed in"])
+        self.assertEqual([x["action"] for x in a["items"]][:3], ["Made an invite", "Opened sign-up", "Signed in"])
 
 
     # ---- calls ----

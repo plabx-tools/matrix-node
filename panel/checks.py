@@ -59,6 +59,10 @@ class Checks:
         while not self._stop.wait(30):
             try:
                 self.enforce_lock()
+                s = self.synapse()
+                if s:
+                    self.watch_invites(s)
+                    self.finish_removals(s)
                 last = self.store.get("last_daily", 0)
                 if now_ms() - last > DAY_MS:
                     self.daily()
@@ -71,7 +75,7 @@ class Checks:
 
     def enforce_lock(self) -> int:
         """While sign-up is locked, no invite may stay valid, even one made from the phone app."""
-        if not self.store.get("signup_locked", False):
+        if not self.store.signup_locked():
             return 0
         s = self.synapse()
         if not s:
@@ -82,6 +86,73 @@ class Checks:
             self.store.log("panel", "Removed an invite made while sign-up was locked", t["token"][:4] + "…")
             removed += 1
         return removed
+
+    def watch_invites(self, s: Synapse) -> dict:
+        """Works out which new account used which invite, and locks sign-up again once the last invite is used up.
+
+        Synapse counts uses per invite but doesn't record who used it. So: when an invite's count goes up, the accounts
+        created since the last look are matched to it. With one-person invites that's exact."""
+        result = {"matched": 0, "relocked": False}
+        tokens = s.get("/_synapse/admin/v1/registration_tokens").get("registration_tokens", [])
+        seen = self.store.get("invite_seen", {})
+        t = now_ms()
+        since = self.store.get("users_seen_ts")
+        bumped = [(tok["token"], tok.get("completed", 0) - seen.get(tok["token"], 0)) for tok in tokens
+                  if tok.get("completed", 0) > seen.get(tok["token"], 0)]
+        used_now = bool(bumped)
+        if since is None:  # first look: accounts that already exist were made before the panel watched
+            bumped = []
+        if bumped:
+            known = self.store.invite_uses()
+            recent = s.get("/_synapse/admin/v2/users", limit=100, guests=False, order_by="creation_ts", dir="b").get("users", [])
+            new = sorted((u for u in recent if u["name"] not in known and (ms(u.get("creation_ts")) or 0) >= since - 60_000),
+                         key=lambda u: ms(u.get("creation_ts")) or 0)
+            bumped.sort(key=lambda b: self.store.invite_notes().get(b[0], {}).get("ts") or 0)
+            for token, count in bumped:
+                for _ in range(count):
+                    if not new:
+                        break
+                    u = new.pop(0)
+                    self.store.add_invite_use(u["name"], token)
+                    note = self.store.invite_notes().get(token, {}).get("note")
+                    self.store.log("panel", "Joined with an invite", u["name"], token[:4] + "…" + (f" (for {note})" if note else ""))
+                    result["matched"] += 1
+        self.store.set("invite_seen", {tok["token"]: tok.get("completed", 0) for tok in tokens})
+        self.store.set("users_seen_ts", t)
+        valid = sum(1 for tok in tokens
+                    if (tok.get("uses_allowed") is None or tok.get("completed", 0) + tok.get("pending", 0) < tok["uses_allowed"])
+                    and (tok.get("expiry_time") is None or tok["expiry_time"] > t))
+        before = self.store.get("valid_invites_before")
+        self.store.set("valid_invites_before", valid)
+        if not self.store.signup_locked() and self.store.auto_relock() and valid == 0 and (before or used_now):
+            self.store.set("signup_locked", True)
+            self.store.log("panel", "Locked sign-up again: no invites are left")
+            result["relocked"] = True
+        return result
+
+    # ---- removing someone from the network ----
+
+    def finish_removals(self, s: Synapse) -> list[str]:
+        """Accounts being removed wait here until Synapse has deleted their messages; then they're deactivated."""
+        pending = self.store.get("removals", {})
+        done = []
+        for uid, r in list(pending.items()):
+            status = "complete"
+            if r.get("redact_id"):
+                try:
+                    status = s.get(f"/_synapse/admin/v1/user/redact_status/{q(r['redact_id'])}").get("status", "active")
+                except SynapseError as e:
+                    status = "failed" if e.status == 404 else "active"
+            if status in ("scheduled", "active") and now_ms() - r["ts"] < 6 * 3600_000:
+                continue
+            s.post(f"/_synapse/admin/v1/deactivate/{q(uid)}", {"erase": True})
+            detail = None if status == "complete" else "some messages couldn't be deleted" if status == "failed" else "gave up waiting for message deletion"
+            self.store.log(r.get("admin", "panel"), "Removed from the network", uid, detail)
+            pending.pop(uid)
+            done.append(uid)
+        if done:
+            self.store.set("removals", pending)
+        return done
 
     # ---- daily ----
 

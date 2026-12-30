@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS kv (
 CREATE TABLE IF NOT EXISTS invites (
     token TEXT PRIMARY KEY, ts INTEGER NOT NULL, admin TEXT NOT NULL, note TEXT
 );
+CREATE TABLE IF NOT EXISTS invite_uses (
+    user_id TEXT PRIMARY KEY, token TEXT, ts INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS federation (
     destination TEXT PRIMARY KEY, first_seen INTEGER NOT NULL, last_checked INTEGER,
     software TEXT, version TEXT, reachable INTEGER, error TEXT
@@ -103,6 +106,22 @@ class Store:
 
     def invite_notes(self) -> dict[str, dict]:
         return {r["token"]: r for r in self._all("SELECT * FROM invites")}
+
+    def signup_locked(self) -> bool:
+        """Sign-up starts locked: nobody joins until an admin opens it and makes an invite."""
+        return self.get("signup_locked", True)
+
+    def auto_relock(self) -> bool:
+        return self.get("auto_relock", True)
+
+    # ---- which account used which invite (Synapse doesn't record it; the watchdog works it out) ----
+
+    def add_invite_use(self, user_id: str, token: str | None):
+        """token None means the account wasn't made with an invite here (made by hand, or before the panel)."""
+        self._run("INSERT OR IGNORE INTO invite_uses(user_id,token,ts) VALUES(?,?,?)", (user_id, token, now_ms()))
+
+    def invite_uses(self) -> dict[str, dict]:
+        return {r["user_id"]: r for r in self._all("SELECT * FROM invite_uses")}
 
     # ---- federation ----
 
