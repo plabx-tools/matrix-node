@@ -11,6 +11,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from .calls import CallMonitor
 from .checks import DAY_MS, Checks, ms, version_tuple
 from .config import Config
 from .qr import qr_svg
@@ -76,7 +77,8 @@ class Panel:
         self.store = store
         self.sessions = Sessions(cfg.session_hours)
         self.background_token = background_token
-        self.checks = Checks(cfg, store, lambda: self.background_token or self.sessions.any_token())
+        self.rtc = CallMonitor(cfg, store)
+        self.checks = Checks(cfg, store, lambda: self.background_token or self.sessions.any_token(), calls=self.rtc)
         # Slow down password guessing: a short pause after each failed sign-in.
         self.failed_logins = 0
         self.login_delay = 1.0  # seconds per recent failure, up to 5
@@ -125,6 +127,7 @@ class Panel:
         invites = s.get("/_synapse/admin/v1/registration_tokens", valid=True).get("registration_tokens", [])
         snaps = self.store.snapshots(1)
         versions = self.store.get("versions", {})
+        unencrypted = self.unencrypted_rooms(s)
         disks = []
         for label, path in (("Media", self.cfg.media_path), ("Database", self.cfg.data_path)):
             if path:
@@ -133,6 +136,14 @@ class Panel:
                     disks.append({"label": label, "path": path, "total": du.total, "used": du.used, "free": du.free})
                 except OSError as e:
                     disks.append({"label": label, "path": path, "error": str(e)})
+        calls, call_notices = None, []
+        if self.cfg.calls_enabled:
+            now = self.rtc.current() if self.rtc.configured() else {}
+            calls = {"configured": self.rtc.configured(), "active": now.get("calls"), "participants": now.get("participants"),
+                     "error": now.get("error")}
+            call_notices = self.rtc.notices(s)
+            if now.get("error") and not any(n["text"].startswith("Calls: Live call numbers") for n in call_notices):
+                call_notices.append({"level": "warn", "text": "Calls: can't read live calls: " + now["error"]})
         return {
             "server_name": self.cfg.server_name,
             "synapse": s.get("/_synapse/admin/v1/server_version").get("server_version"),
@@ -143,9 +154,30 @@ class Panel:
             "signup_locked": self.store.get("signup_locked", False),
             "valid_invites": len(invites),
             "disks": disks,
-            "notices": self.notices(versions),
+            "unencrypted_rooms": len(unencrypted),
+            "notices": self.notices(versions) + ([{
+                "level": "warn",
+                "text": f"{len(unencrypted)} room(s) aren't end-to-end encrypted: {', '.join(unencrypted[:3])}. "
+                        "Set encryption_enabled_by_default_for_room_type: all in homeserver.yaml so new rooms always are, "
+                        "and ask the people in these rooms to tap Turn on in PeerChat.",
+            }] if unencrypted else []) + call_notices,
+            "calls": calls,
             "last_daily": self.store.get("last_daily"),
         }
+
+    @staticmethod
+    def unencrypted_rooms(s: Synapse, cap: int = 20000) -> list[str]:
+        """Names of rooms without end-to-end encryption. The admin room list pages with next_batch."""
+        out, frm, seen = [], 0, 0
+        while seen < cap:
+            page = s.get("/_synapse/admin/v1/rooms", limit=500, **{"from": frm})
+            rooms = page.get("rooms", [])
+            seen += len(rooms)
+            out += [r.get("name") or r.get("canonical_alias") or r["room_id"] for r in rooms if not r.get("encryption")]
+            if page.get("next_batch") is None or not rooms:
+                break
+            frm = page["next_batch"]
+        return out
 
     def notices(self, versions: dict) -> list[dict]:
         out = []
@@ -391,6 +423,17 @@ class Panel:
         return {"versions": self.store.get("versions", {}), "history": self.store.history(),
                 "outside_checks": self.cfg.outside_checks}
 
+    def calls(self, sess, s, body, query):
+        """Setup checks, live calls and peaks. Counts and durations only; the LiveKit secret never leaves the panel."""
+        checks = self.rtc.run_checks(s)
+        live = self.rtc.sample()
+        snaps = [x for x in self.store.snapshots(int(query.get("days", 90))) if "calls_peak" in x]
+        return {"enabled": self.cfg.calls_enabled, "configured": self.rtc.configured(),
+                "livekit_url": self.cfg.livekit_url, "jwt_url_override": self.cfg.rtc_jwt_url,
+                "checks": checks, "live": live, "peak_today": self.rtc.peak_today(),
+                "snapshots": [{"day": x["day"], "calls_peak": x.get("calls_peak", 0),
+                               "call_participants_peak": x.get("call_participants_peak", 0)} for x in snaps]}
+
     def run_checks(self, sess, s, body, query):
         self.store.log(sess["user_id"], "Ran the daily checks now")
         result = self.checks.daily()
@@ -437,6 +480,7 @@ ROUTES = [
     ("POST", r"/api/media", "media_action"),
     ("GET", r"/api/activity", "activity"),
     ("GET", r"/api/tracking", "tracking"),
+    ("GET", r"/api/calls", "calls"),
     ("GET", r"/api/versions", "versions"),
     ("POST", r"/api/checks", "run_checks"),
     ("GET", r"/api/federation", "federation"),

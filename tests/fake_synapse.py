@@ -27,6 +27,10 @@ class FakeSynapse:
         self.notices = []
         self.blocked_rooms = set()
         self.calls = []
+        # Calls (MatrixRTC): the Synapse features Element Call needs, TURN, and where .well-known points.
+        self.rtc_features = {"org.matrix.msc4140": True, "org.matrix.msc3266": True, "org.matrix.msc4222": True}
+        self.turn_uris = ["turn:turn.example.org:3478?transport=udp", "turns:turn.example.org:5349?transport=tcp"]
+        self.rtc_service_url = None  # e.g. FakeLiveKit.url + "/livekit/jwt"; None leaves rtc_foci out
         t = now()
         people = [("admin", "Server Admin", True), ("mary", "Mary Lopez", False), ("james", "James Carter", False),
                   ("rosa", "Rosa Delgado", False), ("sam", "Sam Patel", False), ("grace", "Grace Whitfield", False)]
@@ -109,7 +113,13 @@ class FakeSynapse:
             self.tokens[tok] = uid
             return 200, {"access_token": tok, "user_id": uid, "device_id": "PANEL"}
         if path == "/_matrix/client/versions":
-            return 200, {"versions": ["v1.11", "v1.12", "v1.13"], "unstable_features": {"org.matrix.msc4186": True, "org.matrix.msc3916.stable": True, "off.feature": False}}
+            return 200, {"versions": ["v1.11", "v1.12", "v1.13"], "unstable_features": {
+                "org.matrix.msc4186": True, "org.matrix.msc3916.stable": True, "off.feature": False, **self.rtc_features}}
+        if path == "/.well-known/matrix/client":
+            wk = {"m.homeserver": {"base_url": f"https://{self.server}"}}
+            if self.rtc_service_url:
+                wk["org.matrix.msc4143.rtc_foci"] = [{"type": "livekit", "livekit_service_url": self.rtc_service_url}]
+            return 200, wk
         if path == "/_matrix/key/v2/server":
             return 200, {"verify_keys": {"ed25519:a_x": {"key": "x"}}, "valid_until_ts": now() + 5 * DAY}
         if not who:
@@ -117,6 +127,8 @@ class FakeSynapse:
         if path == "/_matrix/client/v3/logout":
             self.tokens = {k: v for k, v in self.tokens.items() if v != who}
             return 200, {}
+        if path == "/_matrix/client/v3/voip/turnServer":
+            return 200, ({"username": "1700000000:" + who, "password": "made-up", "uris": self.turn_uris, "ttl": 86400} if self.turn_uris else {})
         if path == "/_matrix/client/v3/capabilities":
             return 200, {"capabilities": {"m.room_versions": {"default": "10", "available": {"10": "stable", "11": "stable", "org.matrix.msc4289": "unstable"}}}}
         if not self.users[who]["admin"]:

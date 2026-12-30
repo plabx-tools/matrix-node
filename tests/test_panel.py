@@ -1,4 +1,7 @@
 """End-to-end tests: the real panel talking to a pretend Synapse. Run: python -m unittest discover tests"""
+import base64
+import hashlib
+import hmac
 import json
 import os
 import sys
@@ -12,10 +15,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from panel.calls import make_jwt  # noqa: E402
 from panel.config import Config  # noqa: E402
 from panel.qr import QrCode  # noqa: E402
 from panel.store import Store  # noqa: E402
 from panel.web import Panel, serve  # noqa: E402
+from tests.fake_livekit import FakeLiveKit  # noqa: E402
 from tests.fake_synapse import FakeSynapse  # noqa: E402
 
 
@@ -47,19 +52,37 @@ class Client:
 class PanelTest(unittest.TestCase):
     def setUp(self):
         self.fake = FakeSynapse().start()
+        self.lk = FakeLiveKit().start()
+        self.fake.rtc_service_url = self.lk.url + "/livekit/jwt"
         self.tmp = tempfile.TemporaryDirectory()
-        cfg = Config(synapse_url=self.fake.url, server_name="chat.example.org", bind="127.0.0.1", port=0,
-                     db_path=os.path.join(self.tmp.name, "p.db"), media_path=self.tmp.name, data_path=None,
-                     outside_checks=False, federation_enabled=False, public_host="chat.example.org", session_hours=8)
+        self.secret_file = os.path.join(self.tmp.name, "livekit_secret")
+        Path(self.secret_file).write_text(self.lk.secret + "\n")
+        self.cfg = Config(synapse_url=self.fake.url, server_name="chat.example.org", bind="127.0.0.1", port=0,
+                          db_path=os.path.join(self.tmp.name, "p.db"), media_path=self.tmp.name, data_path=None,
+                          outside_checks=False, federation_enabled=False, public_host="chat.example.org", session_hours=8,
+                          livekit_url=self.lk.url, livekit_api_key=self.lk.api_key, livekit_secret_file=self.secret_file)
+        self.start_panel(self.cfg)
+
+    def start_panel(self, cfg):
         self.panel = Panel(cfg, Store(cfg.db_path))
+        self.panel.rtc.wellknown_url = self.fake.url + "/.well-known/matrix/client"
         self.httpd = serve(self.panel)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.c = Client(f"http://127.0.0.1:{self.httpd.server_address[1]}")
 
-    def tearDown(self):
+    def stop_panel(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+
+    def calls_on(self, **changes):
+        """Restart the panel with PANEL_CALLS_ENABLED=true (and any other setting changes)."""
+        self.stop_panel()
+        self.start_panel(replace(self.cfg, calls_enabled=True, **changes))
+
+    def tearDown(self):
+        self.stop_panel()
         self.fake.stop()
+        self.lk.stop()
         self.tmp.cleanup()
 
     def login(self):
@@ -116,6 +139,8 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(status, 200, o)
         self.assertEqual(o["users"], 6)
         self.assertEqual(o["rooms"], 3)
+        self.assertEqual(o["unencrypted_rooms"], 1)
+        self.assertTrue(any("encryption_enabled_by_default_for_room_type" in n["text"] for n in o["notices"]))
         self.assertFalse(o["signup_locked"])
         self.assertEqual(len(o["disks"]), 1)
 
@@ -230,6 +255,134 @@ class PanelTest(unittest.TestCase):
         self.c.call("POST", "/api/invites", {"uses": 1})
         _, a = self.c.call("GET", "/api/activity")
         self.assertEqual([x["action"] for x in a["items"]][:2], ["Made an invite", "Signed in"])
+
+
+    # ---- calls ----
+
+    def test_jwt(self):
+        token = make_jwt("APIkey", "s3cret", {"roomList": True, "roomAdmin": True}, now=1_700_000_000)
+        head, body, sig = token.split(".")
+        unb64 = lambda x: base64.urlsafe_b64decode(x + "=" * (-len(x) % 4))  # noqa: E731
+        self.assertEqual(json.loads(unb64(head)), {"alg": "HS256", "typ": "JWT"})
+        self.assertEqual(json.loads(unb64(body)), {"iss": "APIkey", "sub": "matrix-panel", "nbf": 1_700_000_000, "exp": 1_700_000_060,
+                                                   "video": {"roomList": True, "roomAdmin": True}})
+        self.assertEqual(unb64(sig), hmac.new(b"s3cret", f"{head}.{body}".encode(), hashlib.sha256).digest())
+        self.assertNotIn("=", token)
+
+    def test_calls_setup_all_good(self):
+        self.login()
+        a = self.lk.add_call(3, minutes_ago=12)
+        self.lk.add_call(2, minutes_ago=1)
+        self.lk.add_call(0, minutes_ago=30)  # everyone left; LiveKit hasn't closed it yet
+        status, r = self.c.call("GET", "/api/calls")
+        self.assertEqual(status, 200, r)
+        levels = {c["key"]: c["level"] for c in r["checks"]}
+        self.assertEqual(levels, {"wellknown": "ok", "jwt": "ok", "org.matrix.msc4140": "ok", "org.matrix.msc3266": "ok",
+                                  "org.matrix.msc4222": "ok", "livekit": "ok", "api": "ok", "turn": "info"})
+        turn = next(c for c in r["checks"] if c["key"] == "turn")
+        self.assertIn("2 TURN address(es)", turn["detail"])
+        live = r["live"]
+        self.assertEqual((live["total_calls"], live["total_participants"], live["empty_rooms"]), (2, 5, 1))
+        self.assertEqual(live["calls"][0]["participants"], 3)
+        self.assertTrue(11 * 60 <= live["calls"][0]["seconds"] <= 13 * 60)
+        # Room names are shortened; who is in a call never reaches the page; the secret never does.
+        text = json.dumps(r)
+        self.assertNotIn(a, text)
+        self.assertNotIn("@person", text)
+        self.assertNotIn(self.lk.secret, text)
+        self.assertEqual(self.lk.refused, [])
+        self.assertEqual(self.lk.last_claims["iss"], self.lk.api_key)
+        self.assertEqual(self.lk.last_claims["sub"], "matrix-panel")
+        self.assertEqual(r["peak_today"], {"day": r["peak_today"]["day"], "calls": 2, "participants": 5})
+
+    def test_calls_setup_problems(self):
+        self.login()
+        self.fake.rtc_service_url = None
+        self.fake.rtc_features["org.matrix.msc4140"] = False
+        self.fake.turn_uris = []
+        _, r = self.c.call("GET", "/api/calls")
+        by = {c["key"]: c for c in r["checks"]}
+        self.assertEqual(by["wellknown"]["level"], "bad")
+        self.assertIn("rtc_foci", by["wellknown"]["fix"])
+        self.assertEqual(by["jwt"]["level"], "bad")
+        self.assertIn("PANEL_RTC_JWT_URL", by["jwt"]["fix"])
+        self.assertEqual(by["org.matrix.msc4140"]["level"], "bad")
+        self.assertIn("max_event_delay_duration", by["org.matrix.msc4140"]["fix"])
+        self.assertEqual(by["org.matrix.msc3266"]["level"], "ok")
+        self.assertEqual(by["turn"]["level"], "info")  # LiveKit has its own TURN: not an error
+        # Overview: no call warnings while calls are off.
+        _, o = self.c.call("GET", "/api/overview")
+        self.assertIsNone(o["calls"])
+        self.assertFalse(any(n["text"].startswith("Calls:") for n in o["notices"]))
+        # With calls on, each failing check becomes a notice, and there's an active-calls card.
+        self.calls_on(rtc_jwt_url=self.lk.url + "/livekit/jwt")
+        self.login()
+        self.lk.add_call(4, minutes_ago=5)
+        self.lk.jwt_healthy = False
+        _, o = self.c.call("GET", "/api/overview")
+        texts = [n["text"] for n in o["notices"] if n["text"].startswith("Calls:")]
+        self.assertEqual(len(texts), 3, texts)  # .well-known, the sign-in service, MSC4140
+        self.assertTrue(any("healthz said 503" in t for t in texts))
+        self.assertEqual(o["calls"], {"configured": True, "active": 1, "participants": 4, "error": None})
+
+    def test_calls_wrong_secret_and_unset(self):
+        self.login()
+        Path(self.secret_file).write_text("not-the-secret")
+        _, r = self.c.call("GET", "/api/calls")
+        self.assertIn("refused ListRooms", r["live"]["error"])
+        self.assertEqual(self.lk.refused[0], "bad signature")
+        self.assertEqual(next(c for c in r["checks"] if c["key"] == "api")["level"], "bad")
+        self.assertNotIn("not-the-secret", json.dumps(r))
+        self.calls_on(livekit_url=None, livekit_api_key=None, livekit_secret_file=None)
+        self.login()
+        _, r = self.c.call("GET", "/api/calls")
+        self.assertFalse(r["configured"])
+        by = {c["key"]: c["level"] for c in r["checks"]}
+        self.assertEqual((by["livekit"], by["api"], by["jwt"]), ("warn", "info", "ok"))
+        _, o = self.c.call("GET", "/api/overview")
+        self.assertFalse(o["calls"]["configured"])
+
+    def test_call_peaks_tracked(self):
+        self.login()
+        rtc = self.panel.rtc
+        a = self.lk.add_call(2, minutes_ago=3)
+        rtc.sample()
+        b = self.lk.add_call(3, minutes_ago=1)
+        rtc.sample()
+        self.lk.end_call(a)
+        self.lk.end_call(b)
+        rtc.sample()  # calls ended: the peak stays
+        self.assertEqual(rtc.store.get("calls_now")["calls"], 0)
+        self.assertEqual((rtc.peak_today()["calls"], rtc.peak_today()["participants"]), (2, 5))
+        # The daily snapshot keeps today's peak.
+        self.assertTrue(self.c.call("POST", "/api/checks")[1]["ok"])
+        _, t = self.c.call("GET", "/api/tracking")
+        self.assertEqual((t["snapshots"][-1]["calls_peak"], t["snapshots"][-1]["call_participants_peak"]), (2, 5))
+        self.assertEqual(t["snapshots"][-1]["users"], 6)
+        # A bigger moment later in the day updates the snapshot straight away.
+        self.lk.add_call(6, minutes_ago=0)
+        rtc.sample()
+        _, t = self.c.call("GET", "/api/tracking")
+        self.assertEqual(t["snapshots"][-1]["call_participants_peak"], 6)
+        # When the day changes, the old day's peak is written to that day's snapshot and today's starts over.
+        rtc.store.set("calls_peak", {"day": "2026-01-01", "calls": 7, "participants": 20})
+        rtc.sample()
+        days = {x["day"]: x for x in rtc.store.snapshots()}
+        self.assertEqual(days["2026-01-01"]["calls_peak"], 7)
+        self.assertEqual(rtc.peak_today()["participants"], 6)
+        _, r = self.c.call("GET", "/api/calls")
+        self.assertIn("2026-01-01", [x["day"] for x in r["snapshots"]])
+
+    def test_selfcheck_includes_calls(self):
+        self.calls_on()
+        self.login()
+        self.fake.rtc_features["org.matrix.msc4222"] = False
+        self.c.call("POST", "/api/checks")
+        _, f = self.c.call("GET", "/api/federation")
+        results = {c["name"]: c for c in f["selfcheck"]["results"]}
+        self.assertTrue(results["Calls: Call address in .well-known"]["ok"])
+        self.assertFalse(results["Calls: Synapse: state_after in sync (MSC4222)"]["ok"])
+        self.assertEqual(self.panel.store.get("calls_check")["results"][0]["key"], "wellknown")
 
 
 class QrTest(unittest.TestCase):

@@ -28,6 +28,16 @@ class Config:
     # The public address phones use, for invite links and the federation self-check (defaults to server_name).
     public_host: str
     session_hours: int
+    # Voice and video calls (MatrixRTC: LiveKit and its authorization service, lk-jwt-service).
+    # Off: the Calls page still works, but the Overview shows no call warnings or call count.
+    calls_enabled: bool = False
+    # LiveKit's address as the panel sees it, e.g. http://livekit:7880 (ws:// and wss:// work too).
+    livekit_url: str | None = None
+    # An API key LiveKit knows, and a file holding its secret. The secret never leaves this process.
+    livekit_api_key: str | None = None
+    livekit_secret_file: str | None = None
+    # The authorization service's address; normally found from rtc_foci in the client .well-known.
+    rtc_jwt_url: str | None = None
 
     @staticmethod
     def from_env() -> "Config":
@@ -46,4 +56,9 @@ class Config:
             federation_enabled=_bool("PANEL_FEDERATION_ENABLED", False),
             public_host=os.environ.get("PANEL_PUBLIC_HOST", server),
             session_hours=int(os.environ.get("PANEL_SESSION_HOURS", "8")),
+            calls_enabled=_bool("PANEL_CALLS_ENABLED", False),
+            livekit_url=(os.environ.get("PANEL_LIVEKIT_URL") or "").strip().rstrip("/") or None,
+            livekit_api_key=(os.environ.get("PANEL_LIVEKIT_API_KEY") or "").strip() or None,
+            livekit_secret_file=os.environ.get("PANEL_LIVEKIT_SECRET_FILE") or None,
+            rtc_jwt_url=(os.environ.get("PANEL_RTC_JWT_URL") or "").strip().rstrip("/") or None,
         )

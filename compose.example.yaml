@@ -12,10 +12,16 @@ services:
       PANEL_FEDERATION_ENABLED: "false"
       # Optional: an admin access token so the daily checks and the sign-up lock work while nobody is signed in.
       # PANEL_ADMIN_TOKEN_FILE: /private/panel_admin_token
+      # Optional: voice and video calls (see README, Calls).
+      # PANEL_CALLS_ENABLED: "true"
+      # PANEL_LIVEKIT_URL: http://livekit:7880
+      # PANEL_LIVEKIT_API_KEY: panel
+      # PANEL_LIVEKIT_SECRET_FILE: /private/livekit_secret
     volumes:
       - panel-data:/data
       - synapse-data:/synapse-data:ro   # read-only: only for the disk-space figures
       # - ./private/panel_admin_token:/private/panel_admin_token:ro   # chmod 600, never commit it
+      # - ./private/livekit_secret:/private/livekit_secret:ro           # chmod 600, never commit it
     ports:
       - "127.0.0.1:8090:8090"
     depends_on: [synapse]

@@ -54,6 +54,13 @@ const fmt = {
     if (s < 86400 * 45) return `${Math.round(s / 86400)} days ago`;
     return fmt.day(ms);
   },
+  duration(sec) {
+    if (sec === null || sec === undefined) return "—";
+    if (sec < 60) return `${sec} s`;
+    const m = Math.floor(sec / 60);
+    if (m < 60) return `${m} min`;
+    return `${Math.floor(m / 60)} h ${m % 60} min`;
+  },
 };
 
 function svgImg(svg, alt) {
@@ -106,7 +113,7 @@ const state = { me: null, server: "" };
 
 const PAGES = [
   ["overview", "Overview"], ["signup", "Sign-up & invites"], ["users", "Users"], ["rooms", "Rooms"],
-  ["reports", "Reports"], ["announce", "Announcements"], ["media", "Media"], null,
+  ["reports", "Reports"], ["announce", "Announcements"], ["media", "Media"], ["calls", "Calls"], null,
   ["tracking", "User tracking"], ["versions", "Specs & versions"], ["federation", "Federation"], ["activity", "Activity log"],
 ];
 
@@ -179,9 +186,11 @@ VIEWS.overview = async () => {
     h("div", { class: "cards" },
       stat(fmt.num(o.users), "People", "#/users"),
       stat(o.active_week === null ? "—" : fmt.num(o.active_week), "Active this week", "#/tracking"),
-      stat(fmt.num(o.rooms), "Rooms", "#/rooms"),
+      stat(fmt.num(o.rooms), o.unencrypted_rooms ? `Rooms · ${o.unencrypted_rooms} not encrypted` : "Rooms · all encrypted", "#/rooms"),
       stat(o.signup_locked ? "Locked" : "Open", `Sign-up · ${o.valid_invites} valid invite(s)`, "#/signup"),
-      stat(fmt.bytes(o.media_bytes), "Media stored", "#/media")),
+      stat(fmt.bytes(o.media_bytes), "Media stored", "#/media"),
+      o.calls ? stat(o.calls.configured && !o.calls.error ? fmt.num(o.calls.active) : "—",
+        !o.calls.configured ? "Active calls · not set up" : o.calls.error ? "Active calls · can't read" : `Active calls · ${fmt.num(o.calls.participants)} people`, "#/calls") : null),
     h("h2", {}, "Server"),
     h("div", { class: "box" },
       h("p", {}, h("b", {}, "Server name: "), o.server_name),
@@ -461,15 +470,56 @@ function chart(points, keys, labels) {
 
 VIEWS.tracking = async () => {
   const r = await api("GET", "/api/tracking?days=180");
-  const last = r.snapshots[r.snapshots.length - 1];
+  // Call peaks can arrive for a day before its user snapshot does: chart each series only where it exists.
+  const people = r.snapshots.filter((p) => p.users !== undefined);
+  const calls = r.snapshots.filter((p) => p.calls_peak !== undefined);
+  const last = people[people.length - 1];
   return h("div", {}, h("h1", {}, "User tracking"),
     h("p", { class: "muted" }, "A snapshot is saved once a day. Synapse doesn't keep this history itself."),
     last ? h("div", { class: "cards" },
       [["users", "People"], ["active_day", "Active today"], ["active_week", "Active this week"], ["active_month", "Active this month"], ["new_today", "New in the last day"], ["locked", "Locked"]]
         .map(([k, l]) => h("div", { class: "card" }, h("div", { class: "num" }, fmt.num(last[k])), h("div", { class: "label" }, l)))) : h("div", { class: "notice" }, "No snapshot yet. Run the checks on the Specs & versions page, or wait for the daily run."),
-    h("h2", {}, "People and weekly activity"), chart(r.snapshots, ["users", "active_week"], ["People", "Active this week"]),
-    h("h2", {}, "Storage"), chart(r.snapshots.map((p) => ({ ...p, mb: Math.round((p.media_bytes || 0) / 1048576) })), ["mb"], ["Media (MB)"]),
+    h("h2", {}, "People and weekly activity"), chart(people, ["users", "active_week"], ["People", "Active this week"]),
+    h("h2", {}, "Storage"), chart(people.map((p) => ({ ...p, mb: Math.round((p.media_bytes || 0) / 1048576) })), ["mb"], ["Media (MB)"]),
+    calls.length ? [h("h2", {}, "Calls (busiest moment each day)"), chart(calls, ["calls_peak", "call_participants_peak"], ["Calls at once", "People in calls at once"])] : null,
     h("p", { class: "muted small" }, "Synapse's admin API doesn't record which invite each person used, so who-brought-whom isn't shown. Notes on invites (Sign-up page) help you remember."));
+};
+
+const LEVEL = { ok: ["pass", "ok"], warn: ["check", "warn"], bad: ["fail", "bad"], info: ["info", ""] };
+
+VIEWS.calls = async () => {
+  const r = await api("GET", "/api/calls");
+  const live = r.live || {};
+  const peak = r.peak_today || {};
+  const card = (num, label) => h("div", { class: "card" }, h("div", { class: "num" }, num), h("div", { class: "label" }, label));
+  const failing = r.checks.filter((c) => c.level === "bad" || c.level === "warn").length;
+  let liveBox;
+  if (!r.configured) liveBox = h("div", { class: "notice" }, "Set PANEL_LIVEKIT_URL, PANEL_LIVEKIT_API_KEY and PANEL_LIVEKIT_SECRET_FILE to see live calls.");
+  else if (live.error) liveBox = h("div", { class: "notice bad" }, "Can't read live calls: " + live.error);
+  else if (!live.calls.length) liveBox = h("p", { class: "muted" }, "No calls right now.");
+  else liveBox = table(["Call", "People", "Started", "Running for"], live.calls.map((c) => h("tr", {},
+    h("td", { class: "mono" }, c.id), h("td", {}, fmt.num(c.participants)), h("td", {}, fmt.date(c.started)), h("td", {}, fmt.duration(c.seconds)))));
+  return h("div", {},
+    h("div", { class: "row" }, h("h1", { class: "title" }, "Calls"), h("button", { onclick: () => render() }, "Check again")),
+    r.enabled ? null : h("div", { class: "notice" }, "Calls are off for the Overview (PANEL_CALLS_ENABLED=false): it shows no call warnings. Everything here still works."),
+    h("div", { class: "cards" },
+      card(r.configured && !live.error ? fmt.num(live.total_calls) : "—", "Calls now"),
+      card(r.configured && !live.error ? fmt.num(live.total_participants) : "—", "People in calls now"),
+      card(r.configured ? fmt.num(peak.calls) : "—", "Most calls at once today"),
+      card(r.configured ? fmt.num(peak.participants) : "—", "Most people at once today"),
+      card(failing ? `${failing} to fix` : "All good", "Setup checks")),
+    h("h2", {}, "Live calls"),
+    liveBox,
+    r.configured && !live.error ? h("p", { class: "muted small" }, "Calls show as random codes from LiveKit. Who is in a call, and what is said, is never shown: calls are end-to-end encrypted.",
+      live.empty_rooms ? ` ${live.empty_rooms} empty call room(s) are waiting to close.` : "") : null,
+    h("h2", {}, "Setup"),
+    table(["Check", "Result"], r.checks.map((c) => h("tr", {},
+      h("td", {}, c.name),
+      h("td", {}, tag(LEVEL[c.level][0], LEVEL[c.level][1]), " ", c.detail, c.fix ? h("div", { class: "muted small" }, c.fix) : null)))),
+    h("h2", {}, "Busiest moment each day"),
+    r.configured ? chart(r.snapshots, ["calls_peak", "call_participants_peak"], ["Calls at once", "People in calls at once"])
+      : h("p", { class: "muted" }, "Daily peaks are kept once live calls can be read."),
+    h("p", { class: "muted small" }, "Calls need LiveKit (the media server), lk-jwt-service (signs people in to LiveKit with their Matrix account), rtc_foci in /.well-known/matrix/client, and Synapse's delayed events, room summary and state_after features. See the README."));
 };
 
 VIEWS.versions = async () => {

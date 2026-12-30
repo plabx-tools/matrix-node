@@ -33,11 +33,13 @@ def fetch_json(url: str, timeout: float = 8) -> dict:
 
 
 class Checks:
-    def __init__(self, cfg: Config, store: Store, token_source):
-        """token_source() returns an admin access token to use in the background, or None."""
+    def __init__(self, cfg: Config, store: Store, token_source, calls=None):
+        """token_source() returns an admin access token to use in the background, or None.
+        calls is the CallMonitor (panel/calls.py), or None."""
         self.cfg = cfg
         self.store = store
         self.token_source = token_source
+        self.calls = calls
         self._stop = threading.Event()
         self.running = threading.Lock()
 
@@ -60,6 +62,8 @@ class Checks:
                 last = self.store.get("last_daily", 0)
                 if now_ms() - last > DAY_MS:
                     self.daily()
+                if self.calls:  # live call numbers and today's peak; setup checks hourly when calls are on
+                    self.calls.tick(self.synapse())
             except Exception as e:  # keep the loop alive; problems show on the Overview
                 self.store.set("last_error", {"ts": now_ms(), "text": str(e)[:300]})
 
@@ -114,6 +118,7 @@ class Checks:
             "new_today": sum(1 for x in created if x and t - x < DAY_MS),
             "rooms": rooms,
             "media_bytes": sum(m.get("media_length", 0) for m in media),
+            **(self.calls.snapshot_fields() if self.calls else {}),
         }
         self.store.save_snapshot(datetime.now(timezone.utc).strftime("%Y-%m-%d"), data)
         return data
@@ -235,5 +240,9 @@ class Checks:
                 ver = fetch_json(f"https://{base}/_matrix/federation/v1/version").get("server", {})
                 return f"Other servers reach {base} ({ver.get('name')} {ver.get('version')})"
             check("Federation port reachable", fed)
+        if self.calls and self.calls.wanted():
+            for c in self.calls.run_checks(s):
+                if self.cfg.calls_enabled or c["level"] != "info":
+                    out.append({"name": "Calls: " + c["name"], "ok": c["level"] in ("ok", "info"), "detail": c["detail"]})
         self.store.set("selfcheck", {"ts": now_ms(), "results": out})
         return out

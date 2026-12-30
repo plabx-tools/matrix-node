@@ -73,6 +73,17 @@ class Store:
         self._run("INSERT INTO snapshots(day,ts,data) VALUES(?,?,?) ON CONFLICT(day) DO UPDATE SET ts=excluded.ts, data=excluded.data",
                   (day, now_ms(), json.dumps(data)))
 
+    def merge_snapshot(self, day: str, fields: dict, create: bool = True):
+        """Adds figures to a day's snapshot without touching the rest (call peaks come in during the day)."""
+        with self.lock:
+            row = self.db.execute("SELECT data FROM snapshots WHERE day=?", (day,)).fetchone()
+            if row is None and not create:
+                return
+            data = {**(json.loads(row["data"]) if row else {}), **fields}
+            self.db.execute("INSERT INTO snapshots(day,ts,data) VALUES(?,?,?) ON CONFLICT(day) DO UPDATE SET ts=excluded.ts, data=excluded.data",
+                            (day, now_ms(), json.dumps(data)))
+            self.db.commit()
+
     def snapshots(self, days: int = 365) -> list[dict]:
         rows = self._all("SELECT day, data FROM snapshots ORDER BY day DESC LIMIT ?", (days,))
         return [{"day": r["day"], **json.loads(r["data"])} for r in reversed(rows)]
