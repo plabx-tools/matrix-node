@@ -1,0 +1,25 @@
+# Add this service next to Synapse in your compose.yaml.
+# The port is published on the server's localhost ONLY: reach it with an SSH tunnel.
+services:
+  matrix-panel:
+    build: ./matrix-panel        # or the path where you cloned this repo
+    restart: unless-stopped
+    environment:
+      PANEL_SERVER_NAME: chat.example.org
+      PANEL_SYNAPSE_URL: http://synapse:8008
+      PANEL_MEDIA_PATH: /synapse-data/media_store
+      PANEL_DATA_PATH: /synapse-data
+      PANEL_FEDERATION_ENABLED: "false"
+      # Optional: an admin access token so the daily checks and the sign-up lock work while nobody is signed in.
+      # PANEL_ADMIN_TOKEN_FILE: /private/panel_admin_token
+    volumes:
+      - panel-data:/data
+      - synapse-data:/synapse-data:ro   # read-only: only for the disk-space figures
+      # - ./private/panel_admin_token:/private/panel_admin_token:ro   # chmod 600, never commit it
+    ports:
+      - "127.0.0.1:8090:8090"
+    depends_on: [synapse]
+
+volumes:
+  panel-data:
+  # synapse-data: already defined for Synapse
