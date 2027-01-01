@@ -1,0 +1,110 @@
+# Synapse for one PeerChat group: private, invite-only, encrypted by default. Values in double underscores are filled
+# in on the server by mx.py new-group (secrets never leave the server).
+server_name: "__SERVER_NAME__"
+public_baseurl: "https://__SERVER_NAME__/"
+pid_file: /data/homeserver.pid
+signing_key_path: /data/__SERVER_NAME__.signing.key
+log_config: /data/log.config
+media_store_path: /data/media_store
+report_stats: false
+enable_metrics: false
+
+listeners:
+  - port: 8008
+    type: http
+    tls: false
+    x_forwarded: true
+    bind_addresses: ["0.0.0.0"]
+    resources:
+      # client: the phone app. openid: so lk-jwt-service can check a sign-in for calls. "federation" is added
+      # here by mx.py federation only while the panel allows at least one other server.
+      - names: [client, openid]
+        compress: false
+
+database:
+  name: psycopg2
+  args:
+    user: synapse
+    password: "__PG_PASSWORD__"
+    dbname: synapse
+    host: postgres
+    cp_min: 5
+    cp_max: 10
+
+registration_shared_secret: "__REGISTRATION_SECRET__"
+macaroon_secret_key: "__MACAROON_SECRET__"
+form_secret: "__FORM_SECRET__"
+
+# ---- Who can join: invite only. With no invites, nobody can. Never set one of these without the other. ----
+enable_registration: true
+registration_requires_token: true
+
+# ---- A private server: no federation, except with the servers allowed in the panel ----
+# mx.py federation rewrites this line (an allow-list: every server not on it is refused both ways). Don't edit it.
+federation_domain_whitelist: []
+trusted_key_servers: []
+suppress_key_server_warning: true
+allow_public_rooms_over_federation: false
+allow_public_rooms_without_auth: false
+
+# ---- Privacy ----
+require_auth_for_profile_requests: true
+include_profile_data_on_invite: false
+url_preview_enabled: false
+presence:
+  enabled: false
+
+# ---- Everyone joins one room, which feeds PeerChat's People tab (hidden from the chat list) ----
+auto_join_rooms:
+  - "#everyone:__SERVER_NAME__"
+autocreate_auto_join_rooms: true
+autocreate_auto_join_room_preset: public_chat
+autocreate_auto_join_rooms_federated: false   # the Everyone room stays this server's own, even with federation on
+auto_join_mxid_localpart: system
+user_directory:
+  enabled: true
+  search_all_users: true
+
+# ---- Encryption by default for every new room, whichever app makes it ----
+encryption_enabled_by_default_for_room_type: all
+
+# ---- Photos and files ----
+max_upload_size: 100M
+
+# ---- Announcements from the panel arrive in a "Server notices" chat ----
+server_notices:
+  system_mxid_localpart: notices
+  system_mxid_display_name: "Server"
+  room_name: "Server notices"
+
+# ---- Calls (MatrixRTC) and the panel's Mute ----
+experimental_features:
+  msc3266_enabled: true            # room summaries: see who's in a call before joining
+  msc4222_enabled: true            # reliable call membership in sync
+  msc3823_account_suspension: true # the panel's Mute
+  msc4502_enabled: true            # lk-jwt-service asks Synapse whether a caller is in the room
+  msc4512_enabled: true            # Synapse forwards call-ticket requests to lk-jwt-service
+  msc4143_enabled: true            # the older /rtc/transports endpoint, for apps like PeerChat's Element Call
+max_event_delay_duration: 24h      # delayed events (MSC4140): a dropped phone leaves the call cleanly
+
+# Where calls go: the node's shared LiveKit, and this group's own call-ticket service under /__GROUP__/.
+# Both transport types: the current one and the older one some apps still use.
+matrix_rtc:
+  transports:
+    - type: m.livekit
+      url: wss://__RTC_HOST__
+      livekit_service_url: https://__RTC_HOST__/__GROUP__/livekit/jwt
+    - type: livekit
+      url: wss://__RTC_HOST__
+      livekit_service_url: https://__RTC_HOST__/__GROUP__/livekit/jwt
+  advertise_msc4195_stable: true
+
+# lk-jwt-service (call tickets) runs as an application service; its tokens are made on the server.
+app_service_config_files:
+  - /appservices/lk-jwt.yaml
+rc_message:
+  per_second: 0.5
+  burst_count: 30
+rc_delayed_event_mgmt:
+  per_second: 1
+  burst_count: 20

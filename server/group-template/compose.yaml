@@ -1,0 +1,56 @@
+# One group's own Matrix server: Synapse + PostgreSQL + its call-ticket service (lk-jwt-service).
+# Lives in /opt/matrix-groups/<group>; the values come from .env next to this file (made by mx.py new-group).
+# Nothing here is shared with another group. Caddy, LiveKit and matrix-node (in /opt/matrix) are shared by all.
+name: matrix-${GROUP}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: synapse
+      POSTGRES_DB: synapse
+      POSTGRES_PASSWORD_FILE: /run/private/pg_password
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --lc-collate=C --lc-ctype=C"   # what Synapse requires
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./private/pg_password:/run/private/pg_password:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "synapse"]
+      interval: 10s
+      retries: 10
+
+  synapse:
+    image: matrixdotorg/synapse:latest
+    restart: unless-stopped
+    environment:
+      SYNAPSE_CONFIG_PATH: /data/homeserver.yaml
+    volumes:
+      - ./synapse:/data
+      - ./private/lk-jwt-registration.yaml:/appservices/lk-jwt.yaml:ro
+    ports:
+      - "127.0.0.1:${SYNAPSE_PORT}:8008"   # only Caddy and the panel (both on this machine) reach it
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  lk-jwt:
+    image: ghcr.io/element-hq/lk-jwt-service:latest
+    restart: unless-stopped
+    # A Synapse application service (lk-jwt-service 0.11+): it only hands call tickets to this server's own users,
+    # for this server's rooms. The LiveKit key is the node's (LiveKit signs its notifications with one key).
+    environment:
+      LIVEKIT_URL: wss://${RTC_HOST}          # must match matrix_rtc.transports url in homeserver.yaml exactly
+      LIVEKIT_KEY: peerchat
+      LIVEKIT_SECRET_FROM_FILE: /run/private/livekit_peerchat
+      LIVEKIT_HS_SERVER_NAME: ${SERVER_NAME}
+      LIVEKIT_AS_REGISTRATION_FILE: /run/private/lk-jwt-registration.yaml
+      LIVEKIT_CS_API_URL_OVERRIDES: ${SERVER_NAME}=http://synapse:8008
+    volumes:
+      - /opt/matrix/private/livekit_peerchat:/run/private/livekit_peerchat:ro
+      - ./private/lk-jwt-registration.yaml:/run/private/lk-jwt-registration.yaml:ro
+    ports:
+      - "127.0.0.1:${JWT_PORT}:8080"   # Caddy (rtc host, /<group>/livekit/jwt) and LiveKit's notifications
+
+volumes:
+  pg-data:

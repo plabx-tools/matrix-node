@@ -2,7 +2,7 @@
 
 File format, one line:  <name>:scrypt$<n>$<r>$<p>$<salt, base64>$<hash, base64>
 Make one with:  python3 -m panel.opauth NAME > panel_operator   (asks for the password; prints only the hash line)
-matrix-server's mx.py writes the same format. The panel rewrites it when the operator changes the password, so the
+server/mx.py writes the same format. The panel rewrites it when the operator changes the password, so the
 file should sit in a folder the panel's user can write (it's replaced whole, never edited in place).
 """
 import base64

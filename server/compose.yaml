@@ -1,0 +1,53 @@
+# The shared part of the Matrix node: Caddy (HTTPS for every group), LiveKit (calls for every group) and the one
+# matrix-node that manages every group. Lives in /opt/matrix. Each group runs on its own in /opt/matrix-groups/<group>.
+#
+# All three use host networking: LiveKit needs a UDP port range, Caddy serves 80/443, and the panel reaches each
+# group's Synapse on its 127.0.0.1 port. The panel itself listens on 127.0.0.1:8090 only (reach it by SSH tunnel).
+name: matrix
+
+services:
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro      # made by mx.py sync from the list of groups
+      - caddy-data:/data
+      - caddy-config:/config
+
+  livekit:
+    image: livekit/livekit-server:latest
+    restart: unless-stopped
+    network_mode: host
+    command: ["--config", "/etc/livekit.yaml"]
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro      # made by mx.py sync
+      - caddy-data:/caddy:ro   # the rtc host's certificate Caddy keeps, for TURN over TLS (5349)
+
+  matrix-node:
+    build: ./matrix-node
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      PANEL_SERVERS_FILE: /config/servers.json
+    volumes:
+      - panel-data:/data                          # one records file per group
+      - ./panel-servers.json:/config/servers.json:ro   # made by mx.py sync
+      - ./private/tokens:/run/tokens:ro           # each group's admin key for the panel (copied by mx.py sync)
+      - ./private/livekit_panel:/run/private/livekit_panel:ro
+      # The operator's password hash (mx.py operator). Writable, and the panel's user owns the folder, so the
+      # operator can change the password in the panel.
+      - ./private/panel-operator:/run/panel-operator
+      # Federation chosen in the panel: it saves each group's wish in requests/, and root (mx.py federation, started
+      # by matrix-federation.path) changes homeserver.yaml, restarts that Synapse and reports back in applied/.
+      - ./federation/requests:/run/federation/requests
+      - ./federation/applied:/run/federation/applied:ro
+      # Certificates (the Certificates page): the panel asks for a retry in requests/, and root (mx.py certs, started
+      # by matrix-certs.path) restarts Caddy and reports what Caddy's log says in status/.
+      - ./certs/requests:/run/certs/requests
+      - ./certs/status:/run/certs/status:ro
+
+volumes:
+  caddy-data:
+  caddy-config:
+  panel-data:

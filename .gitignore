@@ -4,9 +4,10 @@ __pycache__/
 *.db-journal
 private/
 .venv/
-# Built APKs and checksums: kept locally, not in git. Only the deploy script is tracked.
+# Built APKs, installers and checksums: kept locally, not in git. Only the build and deploy scripts are tracked.
 release/*
 !release/deploy.sh
+!release/build.sh
 # Android build output and machine-specific settings
 android/build/
 android/app/build/

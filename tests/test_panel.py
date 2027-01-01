@@ -742,6 +742,45 @@ class OperatorTest(unittest.TestCase):
     def login(self, pw="a long operator password", user="operator"):
         return self.c.call("POST", "/api/login", {"user": user, "password": pw})
 
+    def test_certificates_page(self):
+        certs_dir = Path(self.tmp.name, "certs")
+        (certs_dir / "requests").mkdir(parents=True)
+        (certs_dir / "status").mkdir()
+        (certs_dir / "status" / "status.json").write_text(json.dumps({"updated_ts": 1, "names": {
+            "tango.example.org": {"state": "failed", "ts": 5, "error": "urn:ietf:params:acme:error:connection: Timeout during connect"}}}))
+        self.hub.node = {"public_ip": "203.0.113.5", "rtc_host": "rtc.example.org", "certs_dir": str(certs_dir)}
+        good = {"verified": True, "error": None, "code": None, "issuer": "Let's Encrypt", "days_left": 60.0, "lifetime_days": 90.0}
+        self.hub.cert_probe = lambda name, ip: good if name != "tango.example.org" else \
+            {"verified": False, "error": "self-signed certificate in certificate chain", "code": 19, "issuer_cn": "Caddy Local Authority - ECC Intermediate"}
+        self.hub.cert_dns = lambda name, ip: {"needed": True, "addresses": ["203.0.113.5"]}
+        self.assertEqual(self.c.call("GET", "/api/certs")[0], 401)
+        self.login()
+        status, r = self.c.call("GET", "/api/certs")
+        self.assertEqual(status, 200, r)
+        rows = {x["name"]: x for x in r["names"]}
+        self.assertEqual(set(rows), {"alpha.example.org", "tango.example.org", "rtc.example.org"})
+        self.assertEqual(rows["alpha.example.org"]["level"], "ok")
+        self.assertEqual(rows["tango.example.org"]["level"], "bad")
+        self.assertIn("port 80", rows["tango.example.org"]["text"])
+        self.assertIsNone(r["act_problem"])
+        # The overview of tango warns; alpha's doesn't (the last check is reused).
+        _, o = self.c.call("GET", "/api/s/tango/overview")
+        self.assertTrue(any("tango.example.org" in n["text"] for n in o["notices"]), o["notices"])
+        _, o = self.c.call("GET", "/api/s/alpha/overview")
+        self.assertFalse(any("Certificate" in n["text"] for n in o["notices"]), o["notices"])
+        # A retry: the panel writes the request; root's status hasn't caught up, so it shows as pending.
+        self.assertEqual(self.c.call("POST", "/api/certs", {"action": "nope"})[0], 400)
+        status, _ = self.c.call("POST", "/api/certs", {"action": "retry"})
+        self.assertEqual(status, 200)
+        req = json.loads((certs_dir / "requests" / "request.json").read_text())
+        self.assertEqual((req["action"], req["requested_by"]), ("retry", "operator"))
+        _, r = self.c.call("GET", "/api/certs")
+        self.assertEqual(r["pending"], "retry")
+        st = json.loads((certs_dir / "status" / "status.json").read_text())
+        (certs_dir / "status" / "status.json").write_text(json.dumps({**st, "request_ts": req["requested_ts"]}))
+        _, r = self.c.call("GET", "/api/certs")
+        self.assertIsNone(r["pending"])
+
     def test_hash(self):
         h = opauth.hash_password("pw one", n=2 ** 10)
         self.assertTrue(opauth.check_password("pw one", h))
@@ -1036,13 +1075,13 @@ class ManageServersTest(unittest.TestCase):
 
 
 class MxPasswordTest(unittest.TestCase):
-    """matrix-server/mx.py's random operator password and its hash, which the panel must accept."""
+    """server/mx.py's random operator password and its hash, which the panel must accept."""
 
     def setUp(self):
         import importlib.util
-        spec = importlib.util.spec_from_file_location("mx", Path(__file__).resolve().parents[2] / "matrix-server" / "mx.py")
+        spec = importlib.util.spec_from_file_location("mx", Path(__file__).resolve().parents[1] / "server" / "mx.py")
         if not spec or not os.path.exists(spec.origin):
-            self.skipTest("matrix-server/mx.py isn't beside matrix-node")
+            self.skipTest("server/mx.py is missing")
         self.mx = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.mx)
 
@@ -1171,3 +1210,118 @@ class PublicTest(unittest.TestCase):
             g.begin("192.0.2.1", "op", True)
         t[0] += 15 * 60 + 1
         g.begin("192.0.2.1", "op", True)   # free again
+
+
+class CertsTest(unittest.TestCase):
+    """panel/certs.py: checking certificates the way a phone does, and saying what's wrong in plain words."""
+
+    def test_names(self):
+        from panel import certs
+        names = certs.node_names([{"id": "a", "server_name": "A.example.org"}, {"id": "b", "server_name": "203.0.113.5"}],
+                                 "203.0.113.5", "panel.example.org")
+        self.assertEqual([n["name"] for n in names], ["a.example.org", "203.0.113.5", "panel.example.org"])
+        self.assertEqual(names[1]["what"], "Matrix server b, calls")
+        self.assertEqual(certs.split_name("203.0.113.5:8449"), ("203.0.113.5", 8449))
+        self.assertEqual(certs.split_name("chat.example.org"), ("chat.example.org", None))
+
+    def test_classify(self):
+        from panel import certs
+        dns_ok = {"needed": True, "addresses": ["203.0.113.5"]}
+        ok = {"verified": True, "days_left": 60, "lifetime_days": 90}
+        self.assertEqual(certs.classify(ok, dns_ok, None)[0], "ok")
+        self.assertEqual(certs.classify({**ok, "days_left": 10}, dns_ok, None)[0], "warn")
+        # A six-day certificate (an IP address) with 3 days left is normal; with 1 it isn't.
+        short = {"verified": True, "days_left": 3, "lifetime_days": 6.9}
+        self.assertEqual(certs.classify(short, {"needed": False}, None)[0], "ok")
+        self.assertEqual(certs.classify({**short, "days_left": 1}, {"needed": False}, None)[0], "warn")
+        level, text = certs.classify({"verified": False, "code": 19, "issuer_cn": "Caddy Local Authority - ECC Intermediate"}, dns_ok, None)
+        self.assertEqual(level, "bad")
+        self.assertIn("stand-in", text)
+        self.assertIn("expired", certs.classify({"verified": False, "code": 10}, dns_ok, None)[1])
+        _, text = certs.classify({"verified": False, "code": 62}, {"needed": True, "addresses": [], "problem": "no DNS record: x"}, None)
+        self.assertIn("no DNS record", text)
+        _, text = certs.classify({"verified": False, "code": 62}, dns_ok, {"state": "failed", "error": "urn:ietf:params:acme:error:rateLimited: too many"})
+        self.assertIn("weekly limit", text)
+        self.assertIn("proxy", certs.acme_hint("urn:ietf:params:acme:error:unauthorized: Invalid response from http://x/.well-known/acme-challenge/y: 404"))
+        self.assertIn("CAA", certs.acme_hint("urn:ietf:params:acme:error:caa: CAA record for x prevents issuance"))
+
+    def test_dns(self):
+        from panel import certs
+        self.assertEqual(certs.dns_check("203.0.113.5:8449", "203.0.113.5"), {"needed": False})
+        self.assertIn("problem", certs.dns_check("no-such-name.invalid", "203.0.113.5"))
+        r = certs.dns_check("localhost", "203.0.113.5")
+        self.assertIn("somewhere else", r.get("problem", ""))
+
+    def test_probe_real_tls(self):
+        import shutil
+        import socket
+        import ssl
+        import subprocess
+        from panel import certs
+        if not shutil.which("openssl"):
+            self.skipTest("no openssl")
+        with tempfile.TemporaryDirectory() as d:
+            key, crt = os.path.join(d, "k.pem"), os.path.join(d, "c.pem")
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                            "-nodes", "-keyout", key, "-out", crt, "-days", "30", "-subj", "/CN=Caddy Local Authority - ECC Intermediate",
+                            "-addext", "subjectAltName=DNS:chat.example.org"], check=True, capture_output=True)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(crt, key)
+            srv = socket.socket()
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            port = srv.getsockname()[1]
+
+            def serve():
+                for _ in range(2):
+                    try:
+                        conn, _ = srv.accept()
+                        with ctx.wrap_socket(conn, server_side=True) as t:
+                            t.recv(1)
+                    except (OSError, ssl.SSLError):
+                        pass
+            th = threading.Thread(target=serve, daemon=True)
+            th.start()
+            p = certs.probe(f"chat.example.org:{port}")
+            th.join(5)
+            srv.close()
+        self.assertFalse(p["verified"])
+        self.assertIn(p["code"], (18, 19, 20, 21))
+        self.assertEqual(p["names"], ["chat.example.org"])
+        self.assertIn(round(p["lifetime_days"]), (30, 31))
+        self.assertEqual(certs.classify(p, {"needed": True, "addresses": ["127.0.0.1"]}, None)[0], "bad")
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        cport = closed.getsockname()[1]
+        closed.close()
+        self.assertIn("couldn't connect", certs.probe(f"chat.example.org:{cport}")["error"])
+
+
+class MxCertsTest(unittest.TestCase):
+    """server/mx.py reading Caddy's log for certificates it couldn't get."""
+
+    def test_events(self):
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("mx", Path(__file__).resolve().parents[1] / "server" / "mx.py")
+        mx = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mx)
+        lines = [
+            'caddy starting',
+            json.dumps({"level": "error", "ts": 100.0, "logger": "tls.obtain", "msg": "could not get certificate from issuer",
+                        "identifier": "a.example.org", "error": "HTTP 400 urn:ietf:params:acme:error:connection - Timeout"}),
+            json.dumps({"level": "error", "ts": 101.0, "logger": "tls.obtain", "msg": "will retry",
+                        "error": "[b.example.org] Obtain: DNS problem: NXDOMAIN", "attempt": 1}),
+            json.dumps({"level": "info", "ts": 90.0, "logger": "tls.obtain", "msg": "certificate obtained successfully", "identifier": "b.example.org"}),
+            json.dumps({"level": "info", "ts": 200.0, "logger": "tls.obtain", "msg": "certificate obtained successfully", "identifier": "a.example.org"}),
+            json.dumps({"level": "info", "ts": 50.0, "logger": "tls.obtain", "msg": "obtaining certificate", "identifier": "c.example.org"}),
+            json.dumps({"level": "info", "ts": 50.0, "logger": "http.log", "msg": "x", "identifier": "d.example.org"}),
+        ]
+        done = mock.Mock(stdout="\n".join(lines) + "\n", returncode=0)
+        with mock.patch.object(mx.subprocess, "run", return_value=done):
+            ev = mx.caddy_cert_events()
+        self.assertEqual(ev["a.example.org"]["state"], "obtained")
+        self.assertEqual(ev["b.example.org"]["state"], "failed")
+        self.assertIn("NXDOMAIN", ev["b.example.org"]["error"])
+        self.assertNotIn("c.example.org", ev)
+        self.assertNotIn("d.example.org", ev)

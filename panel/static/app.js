@@ -19,7 +19,7 @@ function h(tag, attrs, ...kids) {
 }
 
 // Pages talk to the chosen server: /api/users becomes /api/s/<server>/users. A few calls belong to the panel itself.
-const GLOBAL_API = ["/api/login", "/api/me", "/api/logout", "/api/servers", "/api/password"];
+const GLOBAL_API = ["/api/login", "/api/me", "/api/logout", "/api/servers", "/api/password", "/api/certs"];
 
 async function api(method, path, body) {
   if (state.cur && path.startsWith("/api/") && !path.startsWith("/api/manage/") && !GLOBAL_API.includes(path.split("?")[0])) path = `/api/s/${encodeURIComponent(state.cur)}/${path.slice(5)}`;
@@ -145,6 +145,7 @@ function route() {
   let parts = location.hash.replace(/^#\/?/, "").split("?")[0].split("/").filter((x, i) => x || i === 0);
   if (parts[0] === "all") return { page: "all", arg: null };
   if (parts[0] === "servers") return { page: "servers", arg: parts[1] ? decodeURIComponent(parts[1]) : null };
+  if (parts[0] === "certs") return { page: "certs", arg: null };
   const sid = decodeURIComponent(parts[0] || "");
   if (state.servers.some((x) => x.id === sid)) { state.cur = sid; parts = parts.slice(1); }
   const [page, ...rest] = parts;
@@ -176,15 +177,16 @@ function render() {
   const main = h("main", {}, h("p", { class: "loading" }, "Loading…"));
   const picker = many ? h("select", {
     class: "server-pick", "aria-label": "Server to manage",
-    onchange: (e) => { state.cur = e.target.value; location.hash = link(["all", "user", "servers"].includes(page) ? "overview" : page); },
-  }, state.servers.map((x) => h("option", { value: x.id, selected: x.id === state.cur && page !== "all" && page !== "servers" }, x.server_name))) : null;
-  if (picker && (page === "all" || page === "servers")) picker.prepend(h("option", { value: "", selected: true, disabled: true }, "Choose a server…"));
+    onchange: (e) => { state.cur = e.target.value; location.hash = link(["all", "user", "servers", "certs"].includes(page) ? "overview" : page); },
+  }, state.servers.map((x) => h("option", { value: x.id, selected: x.id === state.cur && !["all", "servers", "certs"].includes(page) }, x.server_name))) : null;
+  if (picker && ["all", "servers", "certs"].includes(page)) picker.prepend(h("option", { value: "", selected: true, disabled: true }, "Choose a server…"));
   const nav = h("nav", { "aria-label": "Sections" },
     h("div", { class: "brand" }, "Matrix panel", many ? null : h("small", {}, state.server)),
     many ? h("a", { href: "#/all", class: page === "all" ? "on" : "" }, "All servers") : null,
     state.manage ? h("a", { href: "#/servers", class: page === "servers" ? "on" : "" }, "Add or remove servers") : null,
+    h("a", { href: "#/certs", class: page === "certs" ? "on" : "" }, "Certificates"),
     picker,
-    PAGES.map((p) => p ? h("a", { href: link(p[0]), class: page !== "all" && (p[0] === page || (page === "user" && p[0] === "users")) ? "on" : "" }, p[1]) : h("div", { class: "sep" })),
+    PAGES.map((p) => p ? h("a", { href: link(p[0]), class: !["all", "servers", "certs"].includes(page) && (p[0] === page || (page === "user" && p[0] === "users")) ? "on" : "" }, p[1]) : h("div", { class: "sep" })),
     h("div", { class: "sep" }),
     h("div", { class: "me" }, state.me),
     state.signIn === "operator" ? h("a", { href: link("password"), class: page === "password" ? "on" : "" }, "Change password") : null,
@@ -291,6 +293,47 @@ VIEWS.all = async () => {
         h("td", { class: "small" }, x.ok ? (x.synapse || "").split(" ")[0] : "—"),
         h("td", {}, !x.ok ? h("span", { class: "tag bad" }, "Can't reach: " + x.error)
           : x.check_problem ? h("span", { class: "tag warn" }, "Check problem") : h("span", { class: "tag ok" }, "OK")))))));
+};
+
+// ---------- certificates: every name on the node (certs.py); Caddy gets and renews them ----------
+VIEWS.certs = async () => {
+  const r = await api("GET", "/api/certs");
+  if (r.pending) setTimeout(() => { if (route().page === "certs") render(); }, 15000);
+  const level = { ok: "OK", warn: "Check", bad: "Problem" };
+  const bad = r.names.filter((x) => x.level !== "ok").length;
+  const act = async (body, done) => {
+    try { await api("POST", "/api/certs", body); toast(done); render(); } catch (e) { toast(e.message, true); }
+  };
+  const cert = (c) => !c.not_after ? "—"
+    : h("span", {}, `${c.issuer || "?"}, until ${fmt.day(c.not_after * 1000)}`, h("br"),
+      h("span", { class: "muted small" }, c.days_left < 0 ? "expired" : `${c.days_left} days left`));
+  const rows = r.names.map((x) => h("tr", {},
+    h("td", {}, h("b", { class: "mono nowrap" }, x.name), h("br"), h("span", { class: "muted small" }, x.what)),
+    h("td", {}, tag(level[x.level], x.level)),
+    h("td", { class: "small" }, cert(x.cert)),
+    h("td", { class: "small" }, !x.dns.needed ? "Not needed (IP address)"
+      : x.dns.addresses.length ? x.dns.addresses.join(", ") : h("span", { class: "tag bad" }, "No record")),
+    h("td", { class: "small" }, x.text,
+      x.caddy && x.caddy.error ? h("details", {}, h("summary", {}, "Caddy's last error" + (x.caddy.ts ? ` (${fmt.ago(x.caddy.ts)})` : "")),
+        h("p", { class: "mono small" }, x.caddy.error)) : null)));
+  return h("div", {},
+    h("h1", {}, "Certificates"),
+    h("p", { class: "muted" }, "Every name on this node needs an HTTPS certificate, or phones won't connect. Caddy gets them from Let's Encrypt and renews them by itself: a domain's lasts 90 days, an IP address's six. This page checks each one the way a phone does."),
+    bad ? h("div", { class: "notice bad" }, `${bad} of ${r.names.length} name(s) need attention. See below for what to do.`)
+      : h("div", { class: "notice ok" }, `All ${r.names.length} certificate(s) are valid.`),
+    r.pending ? h("div", { class: "notice warn" }, "Retrying: the node restarts Caddy, which asks Let's Encrypt again for every missing certificate. This takes about a minute; the page checks again by itself.") : null,
+    table(["Name", "State", "Certificate", "DNS (A record)", "What to do"], rows),
+    h("p", { class: "muted small" }, `Checked ${fmt.ago(r.checked_ts)}` + (r.public_ip ? `. This server's address: ${r.public_ip}` : "") +
+      (r.root_updated_ts ? `. Caddy's log read ${fmt.ago(r.root_updated_ts)}.` : ".")),
+    h("div", { class: "row" },
+      h("button", { onclick: () => render() }, "Check again"),
+      r.act_problem || !bad ? null : h("button", {
+        class: "primary", disabled: !!r.pending, onclick: async () => {
+          if (!await confirmBox({ title: "Retry certificates?", text: "Caddy restarts, which drops connections for a second or two (phones reconnect by themselves), and asks Let's Encrypt again for every missing certificate. Fix the DNS or firewall first: Let's Encrypt allows only a few failed tries an hour.", ok: "Retry" })) return;
+          act({ action: "retry" }, "Retry asked");
+        },
+      }, "Retry missing certificates")),
+    r.act_problem ? h("p", { class: "muted small" }, r.act_problem) : null);
 };
 
 VIEWS.overview = async () => {

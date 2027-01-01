@@ -96,6 +96,9 @@ class HubConfig:
     trusted_proxies: tuple[str, ...] = ("127.0.0.1", "::1")
     # A folder the panel can write, for servers added or removed on its Servers page (see serverstore.py).
     servers_store: str | None = None
+    # The node the panel runs on (the servers file's "node", written by mx.py sync): its public address, where calls
+    # go, and the folder for the Certificates page (certs.py). Empty when the panel runs on its own.
+    node: dict | None = None
 
 
 def make_config(merged: dict, sid: str, bind: str, port: int, hours: int, source: str = "file") -> Config:
@@ -157,4 +160,5 @@ def load_servers(path: str) -> HubConfig:
                      operator_file=raw.get("operator_file") or None,
                      public_name=(raw.get("public_name") or "").strip() or None,
                      trusted_proxies=tuple(raw.get("trusted_proxies") or ("127.0.0.1", "::1")),
-                     servers_store=raw.get("servers_store") or None)
+                     servers_store=raw.get("servers_store") or None,
+                     node=raw.get("node") if isinstance(raw.get("node"), dict) else None)

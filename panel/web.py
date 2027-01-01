@@ -12,7 +12,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import opauth
+from . import certs, opauth
 from .guard import Locked, LoginGuard
 from .calls import CallMonitor
 from .checks import DAY_MS, Checks, ms, version_tuple
@@ -113,6 +113,8 @@ class Panel:
         self.checks = Checks(cfg, store, lambda: self.background_token or self.sessions.any_token(cfg.id), calls=self.rtc)
         # Slow down password guessing: a pause after each failed sign-in (see LoginGuard for the lockout).
         self.login_delay = 1.0  # seconds per recent failure from the same address, up to 5
+        # This server's certificate warnings, from the Certificates page's last check (set by Hub._relink).
+        self.cert_notices = lambda: []
 
     def service_user(self) -> str | None:
         """The account behind the panel's admin key for this server (normally @admin:<server>). Asked once."""
@@ -203,7 +205,7 @@ class Panel:
                 "text": f"{len(unencrypted)} room(s) aren't end-to-end encrypted: {', '.join(unencrypted[:3])}. "
                         "Set encryption_enabled_by_default_for_room_type: all in homeserver.yaml so new rooms always are, "
                         "and ask the people in these rooms to tap Turn on in PeerChat.",
-            }] if unencrypted else []) + self.rule_notices(s) + call_notices,
+            }] if unencrypted else []) + self.rule_notices(s) + call_notices + self.cert_notices(),
             "calls": calls,
             "last_daily": self.store.get("last_daily"),
         }
@@ -701,6 +703,11 @@ class Hub:
         self.public_name = (public_name or "").strip().lower() or None
         self.trusted_proxies = tuple(trusted_proxies)
         self.guard = LoginGuard()
+        # The node's public address, calls name and certs folder (the servers file's "node"); see certs.py.
+        self.node: dict = {}
+        self._certs: dict | None = None
+        self._certs_lock = threading.Lock()
+        self.cert_probe, self.cert_dns = certs.probe, certs.dns_check   # replaced in tests
         self.first = panels[0]
         self.bind, self.port, self.session_hours = bind, port, session_hours
         self.sessions = self.first.sessions
@@ -747,6 +754,7 @@ class Hub:
         self.first = panels[0]
         for p in panels:
             p.siblings = {o.cfg.server_name: o.fed for o in panels if o is not p}
+            p.cert_notices = (lambda name: lambda: self.cert_notices(name))(p.cfg.server_name)
 
     def panel(self, sid: str | None) -> Panel:
         if sid is None:
@@ -882,6 +890,64 @@ class Hub:
         return {"servers": rows}
 
     # ---- adding and removing servers (the Servers page; the operator only) ----
+
+    # ---- Certificates (certs.py) ----
+    CERTS_FRESH_S = 6 * 3600   # the Overview's warnings use a check at most this old (the page checks each time)
+
+    def cert_names(self) -> list[dict]:
+        return certs.node_names([{"id": p.cfg.id, "server_name": p.cfg.server_name} for p in self.panels.values()],
+                                self.node.get("rtc_host"), self.public_name)
+
+    def certs_report(self) -> dict:
+        with self._certs_lock:
+            rep = certs.report(self.cert_names(), self.node.get("public_ip"), self.node.get("certs_dir"),
+                               probe_fn=self.cert_probe, dns_fn=self.cert_dns)
+            rep["can_act"] = bool(self.node.get("certs_dir"))
+            self._certs = rep
+            return rep
+
+    def cert_notices(self, server_name: str) -> list[dict]:
+        """The last check's warnings for this server and for the names every server shares (calls, the panel).
+        An old or missing check: a new one starts in the background, for next time."""
+        rep = self._certs
+        if not rep or time.time() * 1000 - rep["checked_ts"] > self.CERTS_FRESH_S * 1000:
+            if not self._certs_lock.locked():
+                threading.Thread(target=self._certs_quietly, daemon=True).start()
+            if not rep:
+                return []
+        mine = {"names": [r for r in rep["names"] if r["name"] == server_name or not r["what"].startswith("Matrix server")]}
+        return certs.notices(mine)
+
+    def _certs_quietly(self):
+        try:
+            self.certs_report()
+        except Exception:
+            pass
+
+    def certs(self, sess: dict) -> dict:
+        rep = self.certs_report()
+        return {**rep, "act_problem": self.certs_problem(sess)}
+
+    def certs_problem(self, sess: dict) -> str | None:
+        if not self.node.get("certs_dir"):
+            return "This panel isn't running on a node set up by mx.py, so it can only check certificates."
+        if self.operator_file and sess.get("token"):
+            return "Only the panel's operator account can retry certificates."
+        return None
+
+    def certs_action(self, sess: dict, body: dict) -> dict:
+        problem = self.certs_problem(sess)
+        if problem:
+            raise ApiError(403, problem)
+        if body.get("action") != "retry":
+            raise ApiError(400, "Unknown action.")
+        try:
+            certs.write_request(self.node["certs_dir"], "retry", sess["user_id"])
+        except OSError:
+            raise ApiError(503, "The panel can't write its certs/requests folder. Run mx.py sync on the server.")
+        for p in self.panels.values():
+            p.store.log(sess["user_id"], "Certificates: retry asked")
+        return {"ok": True}
 
     def manage_problem(self, sess: dict) -> str | None:
         """Why this session can't add or remove servers, or None."""
@@ -1297,6 +1363,10 @@ def make_handler(target):
                     return self._json(200, hub.change_password(sess, self._sid(), self._body(), ip, self.public))
                 if path == "/api/servers" and method == "GET":
                     return self._json(200, hub.summary(sess))
+                if path == "/api/certs" and method == "GET" and not m_server:
+                    return self._json(200, hub.certs(sess))
+                if path == "/api/certs" and method == "POST" and not m_server:
+                    return self._json(200, hub.certs_action(sess, self._body()))
                 if path.startswith("/api/manage/") and not m_server:
                     return self._json(200, hub.manage(method, path, self._body() if method != "GET" else {}, sess))
                 query = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}

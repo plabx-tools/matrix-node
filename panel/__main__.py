@@ -36,6 +36,7 @@ def main():
         hub = Hub.build(list(hc.servers), operators=hc.operators, token_for=lambda c: read_token(c.admin_token_file),
                         operator_file=hc.operator_file, public_name=hc.public_name, trusted_proxies=hc.trusted_proxies,
                         servers_store=hc.servers_store or default_store(hc.servers[0].db_path))
+        hub.node = hc.node or {}
     else:
         cfg = Config.from_env()
         ops = tuple(x.strip() for x in os.environ.get("PANEL_OPERATORS", "").split(",") if x.strip())

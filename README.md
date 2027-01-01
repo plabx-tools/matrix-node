@@ -5,6 +5,9 @@ reports, announcements, media, user tracking, Matrix spec and Synapse version tr
 the PeerChat servers. **For admins only.** By default it's reached through an SSH tunnel; it can also be opened at
 its own HTTPS name behind Caddy, with a sign-in lockout (see [From the internet](#from-the-internet)).
 
+This repo also holds **`server/`**, the scripts that set up the Matrix node the panel runs on (Synapse servers,
+Caddy, LiveKit and the panel itself): see [server/README.md](server/README.md). `release/deploy.sh` deploys both.
+
 - One small Python program. **Standard library only**: no packages to install, nothing fetched by the page.
 - Talks to Synapse's Admin API with the signed-in admin's own token, or with each server's admin key when the panel's operator signs in. The token stays on the server and never reaches the browser.
 - Keeps its own small SQLite database for what Synapse doesn't: daily snapshots, version history, the federation history, invite notes and the activity log. Never message content or passwords.
@@ -25,6 +28,7 @@ its own HTTPS name behind Caddy, with a sign-in lockout (see [From the internet]
 | Specs & versions | Spec versions, room versions and unstable features this server supports; the latest Synapse and Matrix spec from GitHub; Synapse security advisories marked "update needed" when this server is older than the fix; a history of changes. |
 | Federation | **Choose which servers this one federates with**: turn federation on or off, add a server, allow or block it, remove it. It's an allow-list: every server not on it is refused. On a node, the other groups are one click away and each shows whether it allows this one back. Lists the public rooms people on allowed servers could join. Also whether it's on, a self-check (HTTPS and certificate, `.well-known`, signing keys, the federation port when on), and every server that connected: software, version, failures, **Retry now**. |
 | Activity log | Everything done in the panel, by whom and when. |
+| Certificates | Every name on the node (each server, calls, the panel) with its HTTPS certificate as a phone sees it: valid or not, who issued it, days left, where its DNS points. When one is missing it says why in plain words (no DNS record, DNS pointing elsewhere or through a proxy, port 80 blocked, Let's Encrypt's weekly limit, a CAA record) from the certificate itself, a DNS lookup and Caddy's log. **Retry missing certificates** (the operator, on a node) restarts Caddy, which asks Let's Encrypt again at once. The Overview warns about any certificate that is missing or close to expiring. See [Certificates](#certificates). |
 | Add or remove servers | (The operator only.) Add a Matrix server with all its settings, change one added here, remove one, or show a removed one again. See [Adding and removing servers](#adding-and-removing-servers). |
 
 Not yet (phase 2): editing the rest of `homeserver.yaml` from the panel (upload limits), refused federation
@@ -94,7 +98,7 @@ PANEL_SERVER_NAME=chat.example.org PANEL_SYNAPSE_URL=http://localhost:8008 pytho
 | `PANEL_ADMIN_TOKEN_FILE` | unset | A file holding an admin access token, so the daily checks and the sign-up lock run while nobody is signed in. Without it they run only during a signed-in session. Keep the file `chmod 600` and out of git. |
 | `PANEL_OUTSIDE_CHECKS` | `true` | Daily checks against GitHub's public release pages (Synapse, the Matrix spec, Synapse advisories). They send nothing about the server. |
 | `PANEL_FEDERATION_ENABLED` | `false` | Match your `homeserver.yaml`. Ignored once `PANEL_FEDERATION_DIR` has an applied change. |
-| `PANEL_FEDERATION_DIR` | unset | Lets the Federation page change federation: a folder with `requests/` (the panel writes) and `applied/` (something run as root applies the change and reports back, like matrix-server's `mx.py federation`). Unset: the page only shows the state. |
+| `PANEL_FEDERATION_DIR` | unset | Lets the Federation page change federation: a folder with `requests/` (the panel writes) and `applied/` (something run as root applies the change and reports back, like `server/mx.py federation`). Unset: the page only shows the state. |
 | `PANEL_PUBLIC_HOST` | the server name | The host phones connect to, for the self-check. |
 | `PANEL_SESSION_HOURS` | `8` | The longest a sign-in lasts. It also ends after an hour idle. |
 | `PANEL_CALLS_ENABLED`, `PANEL_LIVEKIT_*`, `PANEL_RTC_JWT_URL` | | For voice and video calls: see [Calls](#calls). |
@@ -134,7 +138,7 @@ Each server entry takes the same settings as the variables, in lower case withou
 - A menu at the top switches between servers. "All servers" shows users, rooms and health for each one.
 - The API is `/api/s/<id>/…` for each server. Sign-in, `/api/me` and `/api/servers` are shared.
 
-[matrix-server](../matrix-server) generates this file for a node.
+[server/](server/) generates this file for a node.
 
 ### Adding and removing servers
 
@@ -187,6 +191,29 @@ There are two ways to sign in:
 
 Either way, the account behind each server's admin key (normally `@admin:<server>`) is protected: the panel won't
 reset its password, ban, mute, remove or un-admin it, or remove its devices, because that would break the key.
+
+## Certificates
+
+Caddy gets every certificate from Let's Encrypt and renews it by itself: a domain's lasts 90 days (renewed with
+about 30 left), an IP address's six days (renewed with about 2 left). The panel doesn't handle certificates or keys
+itself; it checks them the way a phone does and explains what's wrong.
+
+- **The check.** For each name the panel opens an HTTPS connection (a domain at 127.0.0.1 with its name, an IP
+  address at itself, on the name's own port such as `:8449` or `:8443`) and checks the certificate against the
+  usual trusted authorities. It also looks up the name's A record and compares it with the node's public address.
+  The page checks each time it opens; the Overview reuses the last check (at most 6 hours old).
+- **Warnings.** Red: no valid certificate (Caddy's stand-in from its own authority, another name's certificate,
+  expired, nothing listening). Yellow: valid but under 14 days left (2 for an IP address's), which means renewing
+  is failing, or valid but the DNS no longer points here, so the next renewal will fail.
+- **Caddy's side** (on a node). `mx.py certs` reads the last 72 hours of Caddy's log for each name's last success
+  or failure and writes it to `/opt/matrix/certs/status/status.json`; the page shows the error and what it means.
+  It runs every 6 hours (with `mx.py livekit-cert`) and when the panel asks for a retry.
+- **Retry.** Caddy backs off after failures (up to a day). **Retry missing certificates** saves a request in
+  `certs/requests/`; root (`matrix-certs.path`) restarts Caddy, waits a minute and reads its log again. At most one
+  restart every 5 minutes, because Let's Encrypt allows only a few failed tries an hour. Fix the DNS or firewall
+  first.
+
+Without a node (the panel on its own), the page still checks every name; the retry and Caddy's log need `mx.py`.
 
 ## Android app
 
@@ -254,10 +281,40 @@ python3 -m tests.demo                         # the panel with made-up data at h
 The QR code encoder (`panel/qr.py`) follows the structure of Project Nayuki's MIT-licensed qrcodegen, rewritten. It was
 checked by decoding its output with ZXing.
 
-## Deploying to the Matrix node
+## Installing a node
 
-`release/deploy.sh [--server svr15] [--skip-tests]` runs the tests, backs up `/opt/matrix` on the node to
-`/root/matrix-node-backup-<time>.tgz`, uploads this repo (without `android/`, `release/` and `tests/`) and the node
-files from `../matrix-server` to staging folders, swaps them in, and re-runs `install-node.sh`. It signs in with the
-SSH tools in `$DEPLOY_TOOLS` (default `/work/tools/deploy`) and prints no secrets. The rest of `release/` (APKs and
-checksums) is ignored by git.
+A release is one file, `release/vX.Y.Z/matrix-node-vX.Y.Z.sh`, next to the Android app
+(`matrix-panel-vX.Y.Z.apk`) and their `SHA256SUMS`. It holds the panel and the node scripts (`server/`), and sets up
+any Ubuntu 24.04+ machine to the point of adding Matrix servers:
+
+```sh
+sudo bash matrix-node-v1.0.0.sh --panel-host panel.example.org    # the panel at https://panel.example.org (443)
+sudo bash matrix-node-v1.0.0.sh                                   # no domains: the panel at https://<IP>:8443
+```
+
+| Option | |
+|---|---|
+| `--panel-host NAME` | The panel, and the phone app's connection, at `https://NAME` on port 443, with the sign-in lockout. Left out: `https://<IP>:8443`. `off`: SSH tunnel only. |
+| `--rtc-host NAME` | Where calls go for every Matrix server on the node. Left out: the machine's IP address. |
+| `--ip IP` | The machine's public IPv4 address, if it can't be detected. |
+
+DNS names must point at the machine without a proxy (on Cloudflare: "DNS only"). Settings are kept after the first
+run. The installer puts in Docker and the firewall, writes `/opt/matrix`, makes the node's keys and the panel's
+operator account (`admin`; it prints the password), starts Caddy and LiveKit and builds the panel. Then:
+
+```sh
+cd /opt/matrix && ./new-group.sh alpha alpha.example.org     # or: ./new-group.sh main ip   (named by the IP address)
+```
+
+That makes the Matrix server and starts the panel, which needs at least one server to manage. Add more the same way,
+then let them federate in the panel's Federation page (or `mx.py connect NAME SERVER`), also with servers on other
+nodes. On a node that's already set up, the installer upgrades it instead: it backs up `/opt/matrix`'s files to
+`/root/matrix-node-backup-<time>.tgz` and keeps every key, account and server.
+
+**Making a release:** raise the version, build the Android app, then `release/build.sh X.Y.Z`. Only `build.sh` and
+`deploy.sh` are in git; the rest of `release/` stays on this computer.
+
+**Deploying over SSH from here:** `release/deploy.sh [--server svr15] [--skip-tests] [--version X.Y.Z] [-- OPTIONS]`
+builds the installer from this working tree (or takes a released one with `--version`), uploads it and runs it as
+root, passing the options after `--`. It signs in with the SSH tools in `$DEPLOY_TOOLS` (default
+`/work/tools/deploy`), and the operator password line is removed on the server so it isn't printed here.
