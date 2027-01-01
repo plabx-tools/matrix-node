@@ -1,5 +1,5 @@
 "use strict";
-// matrix-panel page. No libraries. Text from the server always goes in with textContent, never as HTML.
+// matrix-node page. No libraries. Text from the server always goes in with textContent, never as HTML.
 
 // ---------- tiny helpers ----------
 
@@ -18,7 +18,11 @@ function h(tag, attrs, ...kids) {
   return el;
 }
 
+// Pages talk to the chosen server: /api/users becomes /api/s/<server>/users. A few calls belong to the panel itself.
+const GLOBAL_API = ["/api/login", "/api/me", "/api/logout", "/api/servers", "/api/password"];
+
 async function api(method, path, body) {
+  if (state.cur && path.startsWith("/api/") && !path.startsWith("/api/manage/") && !GLOBAL_API.includes(path.split("?")[0])) path = `/api/s/${encodeURIComponent(state.cur)}/${path.slice(5)}`;
   const opts = { method, headers: { "X-Panel": "1" }, credentials: "same-origin" };
   if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
   const r = await fetch(path, opts);
@@ -74,25 +78,38 @@ function table(headers, rows) {
     h("table", {}, h("thead", {}, h("tr", {}, headers.map((x) => h("th", {}, x)))), h("tbody", {}, rows)));
 }
 
-// A confirmation dialog. `typed` asks the admin to type a word to confirm dangerous actions.
-function confirmBox({ title, text, ok = "OK", danger = false, typed = null, input = null }) {
+// A confirmation dialog. `typed` asks the admin to type a word to confirm dangerous actions: the button stays off
+// until it matches exactly. `noPaste` makes them type it out (removing a server). `more` adds elements under the text.
+function confirmBox({ title, text, ok = "OK", danger = false, typed = null, input = null, noPaste = false, more = null }) {
   return new Promise((resolve) => {
-    const field = (typed || input) ? h("input", { placeholder: typed || input.placeholder || "", "aria-label": typed ? `Type ${typed}` : (input.label || "Value") }) : null;
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    const field = (typed || input) ? h("input", {
+      placeholder: typed ? "" : input.placeholder || "", "aria-label": typed ? `Type ${typed}` : (input.label || "Value"),
+      autocomplete: "off", autocapitalize: "off", spellcheck: "false",
+    }) : null;
+    const okBtn = h("button", {
+      class: danger ? "danger" : "primary", disabled: !!typed,
+      onclick: () => {
+        if (typed && field.value.trim() !== typed) { field.focus(); return; }
+        const v = field ? field.value.trim() : true;
+        d.close(); finish(v);
+      },
+    }, ok);
+    if (typed) {
+      field.addEventListener("input", () => { okBtn.disabled = field.value.trim() !== typed; });
+      if (noPaste) for (const ev of ["paste", "drop"]) field.addEventListener(ev, (e) => { e.preventDefault(); toast("Type it out, please: pasting is off here.", true); });
+    }
     const d = h("dialog", {},
       h("h2", {}, title),
       text ? h("p", {}, text) : null,
-      typed ? h("label", {}, `Type ${typed} to confirm`) : input ? h("label", {}, input.label) : null,
+      more,
+      typed ? h("label", {}, "Type ", h("b", { class: "mono" }, typed), " to confirm") : input ? h("label", {}, input.label) : null,
       field,
       h("div", { class: "dialog-buttons" },
-        h("button", { onclick: () => { d.close(); resolve(null); } }, "Cancel"),
-        h("button", {
-          class: danger ? "danger" : "primary",
-          onclick: () => {
-            if (typed && field.value.trim() !== typed) { field.focus(); return; }
-            d.close(); resolve(field ? field.value.trim() : true);
-          },
-        }, ok)));
-    d.addEventListener("close", () => setTimeout(() => d.remove(), 50));
+        h("button", { onclick: () => { d.close(); finish(null); } }, "Cancel"),
+        okBtn));
+    d.addEventListener("close", () => { finish(null); setTimeout(() => d.remove(), 50); });
     document.body.append(d);
     d.showModal();
     if (field) field.focus();
@@ -109,7 +126,14 @@ function showSecret(title, lines) {
 
 // ---------- state and routing ----------
 
-const state = { me: null, server: "" };
+const state = { me: null, server: "", servers: [], cur: null, home: null, signIn: "matrix", manage: false };
+
+const serverName = (id) => (state.servers.find((x) => x.id === id) || {}).server_name || "";
+
+/** A link inside the chosen server: link("user", "@a:b") -> #/alpha/user/%40a%3Ab */
+function link(page, arg) {
+  return `#/${encodeURIComponent(state.cur || "")}/${page}` + (arg ? "/" + encodeURIComponent(arg) : "");
+}
 
 const PAGES = [
   ["overview", "Overview"], ["signup", "Sign-up & invites"], ["users", "Users"], ["rooms", "Rooms"],
@@ -118,15 +142,28 @@ const PAGES = [
 ];
 
 function route() {
-  const [page, ...rest] = location.hash.replace(/^#\/?/, "").split("/");
+  let parts = location.hash.replace(/^#\/?/, "").split("?")[0].split("/").filter((x, i) => x || i === 0);
+  if (parts[0] === "all") return { page: "all", arg: null };
+  if (parts[0] === "servers") return { page: "servers", arg: parts[1] ? decodeURIComponent(parts[1]) : null };
+  const sid = decodeURIComponent(parts[0] || "");
+  if (state.servers.some((x) => x.id === sid)) { state.cur = sid; parts = parts.slice(1); }
+  const [page, ...rest] = parts;
   return { page: page || "overview", arg: rest.length ? decodeURIComponent(rest.join("/")) : null };
 }
 
 window.addEventListener("hashchange", () => render());
 
 async function start() {
-  try { const me = await api("GET", "/api/me"); state.me = me.user_id; state.server = me.server_name || ""; } catch (_) { state.me = null; }
+  await loadMe();
   render();
+}
+
+async function loadMe() {
+  try {
+    const me = await api("GET", "/api/me");
+    state.me = me.user_id; state.servers = me.servers || []; state.home = me.home || null; state.signIn = me.sign_in || "matrix"; state.manage = !!me.manage;
+    if (!state.cur || !state.servers.some((x) => x.id === state.cur)) state.cur = me.home || (state.servers[0] || {}).id || null;
+  } catch (_) { state.me = null; }
 }
 
 function render() {
@@ -134,12 +171,23 @@ function render() {
   app.replaceChildren();
   if (!state.me) { app.append(loginView()); return; }
   const { page, arg } = route();
+  state.server = serverName(state.cur);
+  const many = state.servers.length > 1;
   const main = h("main", {}, h("p", { class: "loading" }, "Loading…"));
+  const picker = many ? h("select", {
+    class: "server-pick", "aria-label": "Server to manage",
+    onchange: (e) => { state.cur = e.target.value; location.hash = link(["all", "user", "servers"].includes(page) ? "overview" : page); },
+  }, state.servers.map((x) => h("option", { value: x.id, selected: x.id === state.cur && page !== "all" && page !== "servers" }, x.server_name))) : null;
+  if (picker && (page === "all" || page === "servers")) picker.prepend(h("option", { value: "", selected: true, disabled: true }, "Choose a server…"));
   const nav = h("nav", { "aria-label": "Sections" },
-    h("div", { class: "brand" }, "Matrix panel", h("small", {}, state.server)),
-    PAGES.map((p) => p ? h("a", { href: "#/" + p[0], class: p[0] === page || (page === "user" && p[0] === "users") ? "on" : "" }, p[1]) : h("div", { class: "sep" })),
+    h("div", { class: "brand" }, "Matrix panel", many ? null : h("small", {}, state.server)),
+    many ? h("a", { href: "#/all", class: page === "all" ? "on" : "" }, "All servers") : null,
+    state.manage ? h("a", { href: "#/servers", class: page === "servers" ? "on" : "" }, "Add or remove servers") : null,
+    picker,
+    PAGES.map((p) => p ? h("a", { href: link(p[0]), class: page !== "all" && (p[0] === page || (page === "user" && p[0] === "users")) ? "on" : "" }, p[1]) : h("div", { class: "sep" })),
     h("div", { class: "sep" }),
     h("div", { class: "me" }, state.me),
+    state.signIn === "operator" ? h("a", { href: link("password"), class: page === "password" ? "on" : "" }, "Change password") : null,
     h("a", { href: "#", onclick: async (e) => { e.preventDefault(); try { await api("POST", "/api/logout"); } catch (_) { } state.me = null; render(); } }, "Sign out"));
   app.append(h("div", { class: "layout" }, nav, main));
   const view = VIEWS[page] || VIEWS.overview;
@@ -147,6 +195,8 @@ function render() {
 }
 
 function loginView() {
+  const operator = state.signIn === "operator";
+  const server = !operator && state.servers.length > 1 ? h("select", { id: "srv" }, state.servers.map((x) => h("option", { value: x.id }, x.server_name))) : null;
   const user = h("input", { id: "u", autocomplete: "username", required: true });
   const pass = h("input", { id: "p", type: "password", autocomplete: "current-password", required: true });
   const err = h("div", {});
@@ -156,16 +206,20 @@ function loginView() {
     onsubmit: async (e) => {
       e.preventDefault(); btn.disabled = true; err.replaceChildren();
       try {
-        const r = await api("POST", "/api/login", { user: user.value, password: pass.value });
-        pass.value = ""; state.me = r.user_id;
-        const me = await api("GET", "/api/me"); state.server = me.server_name;
+        const r = await api("POST", "/api/login", { user: user.value, password: pass.value, server: server ? server.value : undefined });
+        pass.value = ""; state.me = r.user_id; state.cur = r.home || state.cur;
+        await loadMe();
+        location.hash = state.servers.length > 1 ? "#/all" : link("overview");
         render();
       } catch (ex) { err.replaceChildren(h("div", { class: "notice bad" }, ex.message)); btn.disabled = false; }
     },
   },
     h("h1", {}, "Matrix panel"),
-    h("p", { class: "muted" }, "Sign in with a Matrix server admin account."),
+    h("p", { class: "muted" }, operator
+      ? (state.servers.length > 1 ? "Sign in with the panel's operator account. It manages every server on this node." : "Sign in with the panel's operator account.")
+      : state.servers.length > 1 ? "Sign in with an operator account. It manages every server on this node." : "Sign in with a Matrix server admin account."),
     err,
+    server ? [h("label", { for: "srv" }, "Account on"), server] : null,
     h("label", { for: "u" }, "Username"), user,
     h("label", { for: "p" }, "Password"), pass,
     btn);
@@ -177,6 +231,68 @@ function loginView() {
 
 const VIEWS = {};
 
+// A random password like mx.py's: 40 characters, with upper and lower case letters, digits and symbols.
+function randomPassword(len = 40) {
+  const sets = ["ABCDEFGHJKLMNPQRSTUVWXYZ", "abcdefghijkmnopqrstuvwxyz", "23456789", "!#$%&*+-=?@^_~"];
+  const all = sets.join("");
+  const pick = (s) => { const b = new Uint32Array(1); const lim = 2 ** 32 - (2 ** 32 % s.length);
+    do crypto.getRandomValues(b); while (b[0] >= lim); return s[b[0] % s.length]; };
+  for (;;) {
+    const pw = Array.from({ length: len }, () => pick(all)).join("");
+    if (sets.every((s) => [...pw].some((c) => s.includes(c)))) return pw;
+  }
+}
+
+VIEWS.password = () => {
+  if (state.signIn !== "operator") return h("div", { class: "notice" }, "Only the panel's operator account has a password here.");
+  const field = (id, label, auto) => [h("label", { for: id }, label), h("input", { id, type: "password", autocomplete: auto, required: true })];
+  const [lc, cur] = field("pw-cur", "Current password", "current-password");
+  const [ln, nw] = field("pw-new", "New password (16 or more characters)", "new-password");
+  const [lr, rep] = field("pw-rep", "New password again", "new-password");
+  const show = h("input", { type: "checkbox", id: "pw-show", onchange: () => { for (const f of [nw, rep]) f.type = show.checked ? "text" : "password"; } });
+  const err = h("div", {});
+  const btn = h("button", { class: "primary", type: "submit" }, "Change password");
+  const suggest = h("button", { type: "button", onclick: () => { nw.value = rep.value = randomPassword(); show.checked = true; for (const f of [nw, rep]) f.type = "text"; nw.select(); } }, "Make a random one");
+  return h("div", {},
+    h("h1", {}, "Change password"),
+    h("p", { class: "muted" }, `The password for ${state.me}, the panel's operator account. It works at the next sign-in; every other place you're signed in is signed out. Keep it in a password manager: the server no longer holds a copy once you change it here (mx.py operator new on the server makes a new one if you lose it).`),
+    h("form", {
+      class: "box",
+      onsubmit: async (e) => {
+        e.preventDefault(); err.replaceChildren();
+        if (nw.value !== rep.value) { err.append(h("div", { class: "notice bad" }, "The two new passwords differ.")); return; }
+        btn.disabled = true;
+        try {
+          const r = await api("POST", "/api/password", { current: cur.value, new: nw.value, repeat: rep.value });
+          cur.value = nw.value = rep.value = "";
+          toast("Password changed" + (r.signed_out ? `; signed out ${r.signed_out} other session(s)` : ""));
+        } catch (ex) { err.append(h("div", { class: "notice bad" }, ex.message)); }
+        btn.disabled = false;
+      },
+    }, err, lc, cur, ln, nw, lr, rep,
+      h("label", { for: "pw-show", class: "check" }, show, " Show the new password"),
+      h("div", { class: "dialog-buttons" }, suggest, btn)));
+};
+
+VIEWS.all = async () => {
+  const r = await api("GET", "/api/servers");
+  const ruleText = { invite: "Invite only", open: "Open to anyone!", off: "Sign-up off", unknown: "?" };
+  return h("div", {},
+    h("h1", {}, "All servers"),
+    h("p", { class: "muted" }, "Every Matrix server on this node. Pick one to manage it; each keeps its own users, invites and records."),
+    h("table", {},
+      h("thead", {}, h("tr", {}, ["Server", "People", "Rooms", "Sign-up", "Valid invites", "Synapse", "Health"].map((x) => h("th", {}, x)))),
+      h("tbody", {}, r.servers.map((x) => h("tr", { class: "click", onclick: () => { state.cur = x.id; location.hash = link("overview"); } },
+        h("td", {}, h("b", {}, x.server_name)),
+        h("td", {}, x.ok ? fmt.num(x.users) : "—"),
+        h("td", {}, x.ok ? fmt.num(x.rooms) : "—"),
+        h("td", {}, (x.signup_locked ? "Locked" : "Open") + (x.ok ? ` · ${ruleText[x.rule] || x.rule}` : "")),
+        h("td", {}, x.ok ? fmt.num(x.valid_invites) : "—"),
+        h("td", { class: "small" }, x.ok ? (x.synapse || "").split(" ")[0] : "—"),
+        h("td", {}, !x.ok ? h("span", { class: "tag bad" }, "Can't reach: " + x.error)
+          : x.check_problem ? h("span", { class: "tag warn" }, "Check problem") : h("span", { class: "tag ok" }, "OK")))))));
+};
+
 VIEWS.overview = async () => {
   const o = await api("GET", "/api/overview");
   const stat = (num, label, href) => h(href ? "a" : "div", { class: "card stat", href }, h("div", { class: "num" }, num), h("div", { class: "label" }, label));
@@ -184,13 +300,13 @@ VIEWS.overview = async () => {
     h("h1", {}, "Overview"),
     o.notices.map((n) => h("div", { class: "notice " + n.level }, n.text)),
     h("div", { class: "cards" },
-      stat(fmt.num(o.users), "People", "#/users"),
-      stat(o.active_week === null ? "—" : fmt.num(o.active_week), "Active this week", "#/tracking"),
-      stat(fmt.num(o.rooms), o.unencrypted_rooms ? `Rooms · ${o.unencrypted_rooms} not encrypted` : "Rooms · all encrypted", "#/rooms"),
-      stat(o.signup_locked ? "Locked" : "Open", `Sign-up · ${o.valid_invites} valid invite(s)`, "#/signup"),
-      stat(fmt.bytes(o.media_bytes), "Media stored", "#/media"),
+      stat(fmt.num(o.users), "People", link("users")),
+      stat(o.active_week === null ? "—" : fmt.num(o.active_week), "Active this week", link("tracking")),
+      stat(fmt.num(o.rooms), o.unencrypted_rooms ? `Rooms · ${o.unencrypted_rooms} not encrypted` : "Rooms · all encrypted", link("rooms")),
+      stat(o.signup_locked ? "Locked" : "Open", `Sign-up · ${o.valid_invites} valid invite(s)`, link("signup")),
+      stat(fmt.bytes(o.media_bytes), "Media stored", link("media")),
       o.calls ? stat(o.calls.configured && !o.calls.error ? fmt.num(o.calls.active) : "—",
-        !o.calls.configured ? "Active calls · not set up" : o.calls.error ? "Active calls · can't read" : `Active calls · ${fmt.num(o.calls.participants)} people`, "#/calls") : null),
+        !o.calls.configured ? "Active calls · not set up" : o.calls.error ? "Active calls · can't read" : `Active calls · ${fmt.num(o.calls.participants)} people`, link("calls")) : null),
     h("h2", {}, "Server"),
     h("div", { class: "box" },
       h("p", {}, h("b", {}, "Server name: "), o.server_name),
@@ -275,7 +391,7 @@ function inviteTable(invites, result, invite) {
     h("td", { class: "mono" }, t.token.slice(0, 6) + "…"),
     h("td", {}, t.note || h("span", { class: "muted" }, "—"), t.made_by ? h("div", { class: "muted small" }, "by " + t.made_by) : null),
     h("td", {}, `${t.completed} of ${t.uses_allowed ?? "∞"}`, t.pending ? h("div", { class: "muted small" }, `${t.pending} signing up now`) : null),
-    h("td", { class: "small" }, t.used_by.length ? t.used_by.map((u) => h("div", {}, h("a", { href: "#/user/" + encodeURIComponent(u) }, u)))
+    h("td", { class: "small" }, t.used_by.length ? t.used_by.map((u) => h("div", {}, h("a", { href: link("user", u) }, u)))
       : t.completed ? h("span", { class: "muted" }, "before the panel was watching") : h("span", { class: "muted" }, "—")),
     h("td", {}, t.expiry_time ? fmt.day(t.expiry_time) : "never"),
     h("td", {}, tag(t.state, t.state === "valid" ? "ok" : "")),
@@ -293,7 +409,7 @@ VIEWS.users = async () => {
   const load = async (append) => {
     const q = new URLSearchParams({ search: search.value, show: show.value, from });
     const r = await api("GET", "/api/users?" + q);
-    const rows = r.users.map((u) => h("tr", { class: "click", onclick: () => { location.hash = "#/user/" + encodeURIComponent(u.name); } },
+    const rows = r.users.map((u) => h("tr", { class: "click", onclick: () => { location.hash = link("user", u.name); } },
       h("td", {}, u.displayname || h("span", { class: "muted" }, "(no name)"), h("div", { class: "mono muted" }, u.name)),
       h("td", {}, u.admin ? tag("admin", "ok") : null, u.locked ? tag("banned", "bad") : null, u.suspended ? tag("muted", "warn") : null, u.deactivated ? tag("removed", "bad") : null, u.user_type ? tag(u.user_type) : null),
       h("td", {}, fmt.day(u.creation_ts)),
@@ -359,13 +475,14 @@ VIEWS.user = async (uid) => {
     } catch (e) { toast(e.message, true); }
   };
   const ask = async (title, text, action, extra) => { if (await confirmBox({ title, text, ok: "Yes", danger: true })) act(action, extra); };
-  const buttons = u.deactivated ? [] : [
+  const fixed = u.is_me || u.panel_account;  // the account the panel works with: changing it would lock the panel out
+  const buttons = u.deactivated || u.panel_account ? [] : [
     u.admin
-      ? h("button", { disabled: u.is_me, onclick: () => ask("Remove admin?", "They will no longer be able to manage the server.", "unadmin") }, "Remove admin")
+      ? h("button", { disabled: fixed, onclick: () => ask("Remove admin?", "They will no longer be able to manage the server.", "unadmin") }, "Remove admin")
       : h("button", { onclick: () => ask("Make admin?", "They will be able to manage the server, including this panel.", "admin") }, "Make admin"),
-    h("button", { onclick: () => ask("Reset their password?", "A new password is made and shown once. All their devices are signed out. A PeerChat user who set a safety phrase will need it changed again in the app.", "reset_password") }, "Reset password"),
+    u.is_me ? null : h("button", { onclick: () => ask("Reset their password?", "A new password is made and shown once. All their devices are signed out. A PeerChat user who set a safety phrase will need it changed again in the app.", "reset_password") }, "Reset password"),
   ];
-  const rules = u.deactivated || u.removing || u.is_me ? null : h("div", { class: "box mt" },
+  const rules = u.deactivated || u.removing || fixed ? null : h("div", { class: "box mt" },
     h("h2", {}, "Not following the rules?"),
     h("p", { class: "muted small" }, "Start with the mildest step that works. Everything here is logged."),
     h("div", { class: "row" },
@@ -379,7 +496,7 @@ VIEWS.user = async (uid) => {
     h("p", { class: "muted small" }, h("b", {}, "Mute"), " can read but not post. ", h("b", {}, "Ban"), " is locked out until you undo it. ",
       h("b", {}, "Remove"), " is for good: signed out, optionally their messages and files deleted, then the account is closed and the username can never be used again."));
   return h("div", {},
-    h("p", {}, h("a", { href: "#/users" }, "← Users")),
+    h("p", {}, h("a", { href: link("users") }, "← Users")),
     h("h1", {}, u.displayname || uid),
     h("p", { class: "mono muted" }, uid),
     h("p", {}, u.admin ? tag("admin", "ok") : null, u.locked ? tag("banned", "bad") : null, u.suspended ? tag("muted", "warn") : null,
@@ -389,6 +506,7 @@ VIEWS.user = async (uid) => {
       h("div", { class: "card" }, h("div", { class: "num" }, fmt.ago(u.last_seen_ts)), h("div", { class: "label" }, "Last seen")),
       h("div", { class: "card" }, h("div", { class: "num" }, fmt.num(u.joined_rooms)), h("div", { class: "label" }, "Rooms")),
       h("div", { class: "card" }, h("div", { class: "num" }, fmt.bytes(u.media_bytes)), h("div", { class: "label" }, `${fmt.num(u.media_count)} uploads`))),
+    u.panel_account ? h("div", { class: "notice" }, "The panel manages this server with this account (its admin key). It can't be banned, muted, removed or changed here, so the panel keeps working. Nobody needs to sign in with it.") : null,
     u.removing ? h("div", { class: "notice warn" }, "Being removed: their messages are being deleted. The account closes when that's done.") : null,
     u.joined_with ? h("p", { class: "muted small" }, u.joined_with.by_hand ? "Account made by hand in the panel."
       : `Joined with invite ${u.joined_with.invite}` + (u.joined_with.note ? ` (for ${u.joined_with.note})` : "")) : null,
@@ -399,7 +517,7 @@ VIEWS.user = async (uid) => {
       h("td", {}, d.display_name || "Unnamed", h("div", { class: "mono muted" }, d.device_id)),
       h("td", { class: "small" }, d.last_seen_user_agent || "—", h("div", { class: "muted" }, d.last_seen_ip || "")),
       h("td", {}, fmt.ago(d.last_seen_ts)),
-      h("td", {}, h("button", { class: "danger", onclick: () => ask("Remove this device?", "It is signed out straight away.", "delete_device", { device_id: d.device_id }) }, "Remove"))))) : h("p", { class: "muted" }, "No devices."),
+      h("td", {}, fixed ? null : h("button", { class: "danger", onclick: () => ask("Remove this device?", "It is signed out straight away.", "delete_device", { device_id: d.device_id }) }, "Remove"))))) : h("p", { class: "muted" }, "No devices."),
     h("h2", {}, "Send a message"),
     announceBox(uid));
 };
@@ -441,7 +559,7 @@ VIEWS.reports = async () => {
     h("p", { class: "muted" }, "Messages people reported. In encrypted chats the server sees only who reported and why, not the message."),
     r.reports.length ? table(["When", "Reported", "By", "Reason", ""], r.reports.map((x) => h("tr", {},
       h("td", {}, fmt.date(x.received_ts)),
-      h("td", {}, h("a", { href: "#/user/" + encodeURIComponent(x.sender) }, x.sender), h("div", { class: "muted small" }, "in ", x.name || x.canonical_alias || x.room_id)),
+      h("td", {}, h("a", { href: link("user", x.sender) }, x.sender), h("div", { class: "muted small" }, "in ", x.name || x.canonical_alias || x.room_id)),
       h("td", { class: "small" }, x.user_id),
       h("td", {}, x.reason || h("span", { class: "muted" }, "(no reason given)")),
       h("td", {}, h("button", { onclick: async () => { try { await api("DELETE", "/api/reports/" + encodeURIComponent(x.id)); toast("Dismissed"); render(); } catch (e) { toast(e.message, true); } } }, "Dismiss"))))) : h("p", { class: "muted" }, "No reports."));
@@ -473,7 +591,7 @@ VIEWS.media = async () => {
   return h("div", {}, h("h1", {}, "Media"),
     h("h2", {}, "Storage by person"),
     r.users.length ? table(["Person", "Uploads", "Space", ""], r.users.map((u) => h("tr", {},
-      h("td", {}, h("a", { href: "#/user/" + encodeURIComponent(u.user_id) }, u.displayname || u.user_id), h("div", { class: "mono muted" }, u.user_id)),
+      h("td", {}, h("a", { href: link("user", u.user_id) }, u.displayname || u.user_id), h("div", { class: "mono muted" }, u.user_id)),
       h("td", {}, fmt.num(u.media_count)), h("td", {}, fmt.bytes(u.media_length)),
       h("td", {}, h("button", {
         class: "danger",
@@ -603,15 +721,74 @@ VIEWS.versions = async () => {
 
 VIEWS.federation = async () => {
   const r = await api("GET", "/api/federation");
+  const here = state.cur;
+  if (r.pending) setTimeout(() => { if (route().page === "federation" && state.cur === here) render(); }, 6000);
   const sc = r.selfcheck;
-  return h("div", {}, h("h1", {}, "Federation"),
-    r.enabled ? h("div", { class: "notice" }, "Federation is on: other Matrix servers can talk to this one.")
-      : h("div", { class: "notice ok" }, "Federation is off. This is a private server; other Matrix servers can't reach its people."),
+  const w = r.wanted || { enabled: false, servers: [] };
+  const applied = r.applied;
+  const allowedNow = new Set(applied && applied.enabled ? applied.allowed || [] : []);
+  const change = async (body, done) => {
+    try { await api("POST", "/api/federation/change", body); toast(done); render(); } catch (e) { toast(e.message, true); }
+  };
+
+  const status = r.enabled
+    ? h("div", { class: "notice" }, `Federation is on with ${allowedNow.size} server(s). Every other Matrix server is refused.`)
+    : h("div", { class: "notice ok" }, "Federation is off. This is a private server; other Matrix servers can't reach its people.");
+  const pending = !r.managed ? null
+    : applied && applied.error && !r.pending ? h("div", { class: "notice bad" }, "The last change couldn't be applied, so the server kept its old settings: " + applied.error)
+    : r.pending ? h("div", { class: "notice warn" }, "Saved. The node is applying it: it restarts this server's Synapse, which takes about a minute. Phones reconnect by themselves.")
+    : null;
+
+  let controls;
+  if (!r.managed) {
+    controls = h("p", { class: "muted small" }, "This node can't change federation from the panel yet. Copy the new mx.py, compose.yaml and install-node.sh to it, then run install-node.sh.");
+  } else {
+    const name = h("input", { class: "grow", placeholder: "Server name, e.g. chat.example.org", "aria-label": "Server name", maxlength: 253 });
+    const note = h("input", { class: "grow", placeholder: "Note (who runs it)", "aria-label": "Note", maxlength: 120 });
+    const add = (n) => change({ action: "add", name: n, note: note.value }, `${n} added`);
+    const listed = new Set(w.servers.map((x) => x.name));
+    const sugg = (r.siblings || []).filter((x) => !listed.has(x.name));
+    controls = h("div", {},
+      h("div", { class: "box" },
+        h("div", { class: "row" },
+          h("b", {}, w.enabled ? "Federation switch: on" : "Federation switch: off"),
+          w.enabled
+            ? h("button", { class: "danger", onclick: async () => { if (!await confirmBox({ title: "Turn federation off?", text: "People here stop receiving messages from every other server. Shared rooms stay, but only this server's copy keeps updating.", ok: "Turn off", danger: true })) return; change({ action: "off" }, "Federation turned off"); } }, "Turn off")
+            : h("button", { class: "primary", onclick: async () => { if (!await confirmBox({ title: "Turn federation on?", text: "Only the servers allowed below can talk to this one. People on them can message people here, and join any public room here by its address.", ok: "Turn on" })) return; change({ action: "on" }, "Federation turned on"); } }, "Turn on")),
+        h("p", { class: "muted small" }, "Allow-list only: this server talks to the servers switched on below and refuses every other. The other server must allow this one too (", h("span", { class: "mono" }, r.server_name || serverName(state.cur)), ")."),
+        w.enabled && !w.servers.some((x) => x.enabled) ? h("div", { class: "notice warn" }, "No servers are allowed yet, so nothing changes until you add one.") : null),
+      h("h2", {}, `Allowed servers (${w.servers.filter((x) => x.enabled).length} of ${w.servers.length})`),
+      w.servers.length ? table(["Server", "State", ""], w.servers.map((x) => {
+        const sib = (r.siblings || []).find((s) => s.name === x.name);
+        return h("tr", {},
+          h("td", {}, h("span", { class: "mono" }, x.name), x.note ? h("div", { class: "muted small" }, x.note) : null,
+            h("div", { class: "muted small" }, `added ${fmt.day(x.added_ts)}` + (x.added_by ? ` by ${x.added_by}` : ""))),
+          h("td", {},
+            x.enabled ? tag("allowed", "ok") : tag("blocked"),
+            r.enabled && allowedNow.has(x.name) ? tag("live", "ok") : (x.enabled && w.enabled ? tag("not live yet", "warn") : null),
+            sib ? (sib.allows_us ? tag("allows us back", "ok") : tag("doesn't allow us yet", "warn")) : null),
+          h("td", {}, h("div", { class: "row" },
+            x.enabled ? h("button", { onclick: () => change({ action: "block", name: x.name }, `${x.name} blocked`) }, "Block")
+              : h("button", { onclick: () => change({ action: "allow", name: x.name }, `${x.name} allowed`) }, "Allow"),
+            h("button", { class: "danger", onclick: async () => { if (!await confirmBox({ title: `Remove ${x.name}?`, ok: "Remove", danger: true })) return; change({ action: "remove", name: x.name }, `${x.name} removed`); } }, "Remove"))));
+      })) : h("p", { class: "muted" }, "No servers yet."),
+      h("div", { class: "box" },
+        h("div", { class: "row" }, name, note, h("button", { class: "primary", onclick: () => { if (name.value.trim()) add(name.value.trim()); } }, "Add server")),
+        sugg.length ? h("div", { class: "row" }, h("span", { class: "muted small" }, "On this node:"),
+          sugg.map((x) => h("button", { onclick: () => add(x.name) }, "+ " + x.name))) : null));
+  }
+
+  const openRooms = r.open_rooms || [];
+  return h("div", {}, h("h1", {}, "Federation"), status, pending, controls,
+    openRooms.length ? h("div", {},
+      h("h2", {}, `Rooms people on allowed servers could join (${openRooms.length})`),
+      h("div", { class: "notice warn" }, "These rooms are public, so anyone on an allowed server can join them by address and see who's in them. That includes the Everyone room behind the People tab. To stop that, make the room invite-only in a Matrix app such as Element."),
+      table(["Room", "People here"], openRooms.map((x) => h("tr", {}, h("td", {}, x.name, h("div", { class: "muted small mono" }, x.room_id)), h("td", {}, fmt.num(x.members)))))) : null,
     h("h2", {}, "Our setup"),
     sc ? table(["Check", "Result"], sc.results.map((c) => h("tr", {}, h("td", {}, c.name), h("td", {}, tag(c.ok ? "pass" : "fail", c.ok ? "ok" : "bad"), " ", c.detail))))
       : h("p", { class: "muted" }, "Not checked yet."),
     sc ? h("p", { class: "muted small" }, "Checked " + fmt.ago(sc.ts)) : null,
-    h("h2", {}, `Other servers (${r.destinations.length})`),
+    h("h2", {}, `Servers that connected (${r.destinations.length})`),
     r.destinations.length ? table(["Server", "Software", "Status", ""], r.destinations.map((d) => h("tr", {},
       h("td", {}, d.destination, h("div", { class: "muted small" }, "first seen " + fmt.day(d.first_seen))),
       h("td", {}, d.software ? `${d.software} ${d.version || ""}` : "—"),
@@ -621,8 +798,7 @@ VIEWS.federation = async () => {
         d.failure_ts ? h("div", { class: "muted small" }, "failing since " + fmt.date(d.failure_ts)) : null,
         d.error ? h("div", { class: "muted small" }, d.error) : null),
       h("td", {}, d.retry_last_ts ? h("button", { onclick: async () => { try { await api("POST", `/api/federation/${encodeURIComponent(d.destination)}/reset`); toast("Retrying in the background"); } catch (e) { toast(e.message, true); } } }, "Retry now") : null))))
-      : h("p", { class: "muted" }, r.enabled ? "No other servers have connected yet." : "None: federation is off."),
-    h("p", { class: "muted small" }, "To block or allow a whole server, edit federation_domain_whitelist in homeserver.yaml (a settings editor comes in phase 2)."));
+      : h("p", { class: "muted" }, r.enabled ? "No other servers have connected yet." : "None: federation is off."));
 };
 
 VIEWS.activity = async () => {
@@ -632,5 +808,131 @@ VIEWS.activity = async () => {
       h("td", { class: "small" }, fmt.date(x.ts)), h("td", { class: "small" }, x.admin), h("td", {}, x.action),
       h("td", { class: "mono" }, x.target || ""), h("td", { class: "small muted" }, x.detail || "")))) : h("p", { class: "muted" }, "Nothing yet."));
 };
+
+
+// ---------- adding and removing servers (the operator only) ----------
+
+// Two questions before anything is removed: "are you sure?", then the whole server name typed out (no pasting).
+// The panel checks the typed name again before it removes anything.
+async function removeServer(x) {
+  const sure = await confirmBox({
+    title: `Remove ${x.server_name}?`, danger: true, ok: "Yes, continue",
+    text: `Are you sure you want to remove ${x.server_name} from the panel? The panel deletes everything it keeps about it: its activity log, daily figures, invite notes` +
+      (x.source === "panel" ? " and the admin key saved here." : ".") +
+      " The Matrix server itself keeps running: nobody's account, message or room changes. This can't be undone.",
+    more: x.source === "panel" ? null : h("p", { class: "notice warn" }, "This server comes from the servers file on the server (on a node, mx.py makes it). Removing it here hides it from the panel; Show again brings it back with empty records."),
+  });
+  if (!sure) return;
+  const typed = await confirmBox({
+    title: "Type the server name", danger: true, ok: "Remove server", typed: x.server_name, noPaste: true,
+    text: `Last check. To remove ${x.server_name} (id ${x.id}), type its whole name below.`,
+  });
+  if (typed !== x.server_name) return;
+  try {
+    const r = await api("POST", `/api/manage/servers/${encodeURIComponent(x.id)}/remove`, { confirm: typed });
+    toast(`Removed ${r.server_name} from the panel` + (r.not_deleted.length ? `; ${r.not_deleted.length} file(s) couldn't be deleted` : ""), r.not_deleted.length > 0);
+    if (state.cur === x.id) state.cur = null;
+    await loadMe();
+    render();
+  } catch (e) { toast(e.message, true); }
+}
+
+VIEWS.servers = async (arg) => {
+  const r = await api("GET", "/api/manage/servers");
+  if (arg) return serverForm(r, arg === "new" ? null : r.servers.find((x) => x.id === arg));
+  const where = (x) => x.source === "panel" ? tag("added here") : tag("servers file", "warn");
+  return h("div", {},
+    h("div", { class: "row" }, h("h1", { class: "title" }, "Add or remove servers"),
+      r.can_manage ? h("button", { class: "primary", onclick: () => { location.hash = "#/servers/new"; } }, "Add a server") : null),
+    r.can_manage ? null : h("div", { class: "notice warn" }, r.why_not),
+    h("p", { class: "muted" }, "The Matrix servers this panel manages. Adding one needs its Synapse address and an admin key for it; the panel checks both before saving. Removing one deletes what the panel keeps about it, never the Matrix server itself."),
+    table(["Server", "Id", "Synapse address", "Settings from", "Admin key", ""], r.servers.map((x) => h("tr", {},
+      h("td", {}, h("b", {}, x.server_name), x.public_host !== x.server_name ? h("div", { class: "muted small" }, "phones use " + x.public_host) : null),
+      h("td", { class: "mono" }, x.id),
+      h("td", { class: "mono" }, x.synapse_url),
+      h("td", {}, where(x)),
+      h("td", {}, x.has_key ? tag("saved", "ok") : tag("missing", "bad")),
+      h("td", { class: "nowrap" },
+        r.can_manage && x.source === "panel" ? h("button", { onclick: () => { location.hash = `#/servers/${encodeURIComponent(x.id)}`; } }, "Edit") : null, " ",
+        r.can_manage ? h("button", { class: "danger", disabled: !x.removable, title: x.removable ? null : "The panel's only server: add another one first", onclick: () => removeServer(x) }, "Remove") : null)))),
+    r.hidden.length ? h("div", {}, h("h2", {}, "Removed from the panel"),
+      h("p", { class: "muted" }, "Servers from the servers file that were removed here. They're still on the server; show one again to manage it (its records start empty)."),
+      table(["Server", "Id", ""], r.hidden.map((x) => h("tr", {}, h("td", {}, x.server_name), h("td", { class: "mono" }, x.id),
+        h("td", {}, h("button", { onclick: async () => {
+          if (!await confirmBox({ title: `Show ${x.server_name} again?`, text: "The panel manages it again, with its admin key from the servers file.", ok: "Show again" })) return;
+          try { await api("POST", `/api/manage/servers/${encodeURIComponent(x.id)}/restore`); toast(`${x.server_name} is back`); await loadMe(); render(); } catch (e) { toast(e.message, true); }
+        } }, "Show again")))))) : null,
+    r.folder ? h("p", { class: "muted small" }, "Servers added here are kept in ", h("span", { class: "mono" }, r.folder), ".") : null);
+};
+
+function serverForm(r, x) {
+  if (!r.can_manage) return h("div", { class: "notice warn" }, r.why_not);
+  if (x === undefined) return h("div", { class: "notice bad" }, "No such server.");
+  const editing = !!x;
+  if (editing && x.source !== "panel") return h("div", { class: "notice warn" }, "This server's settings come from the servers file on the server. Change them there (on a node: mx.py).");
+  const v = x || { outside_checks: true };
+  let n = 0;
+  const input = (key, label, opts = {}) => {
+    const id = "sf-" + (++n);
+    const el = h("input", { id, name: key, value: opts.secret ? "" : (v[key] ?? ""), type: opts.secret ? "password" : "text", placeholder: opts.placeholder || "",
+      autocomplete: opts.secret ? "new-password" : "off", autocapitalize: "off", spellcheck: "false", required: opts.required || null, class: "wide" });
+    return { key, el, nodes: [h("label", { for: id }, label), el, opts.help ? h("div", { class: "muted small" }, opts.help) : null] };
+  };
+  const check = (key, label, help) => {
+    const id = "sf-" + (++n);
+    const el = h("input", { id, type: "checkbox", checked: !!v[key] });
+    return { key, el, check: true, nodes: [h("label", { for: id, class: "check" }, el, " " + label), help ? h("div", { class: "muted small" }, help) : null] };
+  };
+  const f = {
+    id: editing ? null : input("id", "Short id", { required: true, placeholder: "delta", help: "Lower-case letters, digits and dashes. Used in the panel's addresses; it can't be changed later." }),
+    server_name: input("server_name", "Matrix server name", { required: true, placeholder: "chat.example.org", help: "The part after the : in user IDs (@mary:chat.example.org)." }),
+    synapse_url: input("synapse_url", "Synapse address, as this panel reaches it", { required: true, placeholder: "http://127.0.0.1:8008", help: "On the same machine, its local port. Elsewhere, its https:// address." }),
+    public_host: input("public_host", "Public address phones use (optional)", { placeholder: "the server name", help: "For invite links and the self-check. Empty: the server name." }),
+    admin_token: input("admin_token", "Admin access token", { secret: true, help: editing ? "Leave empty to keep the saved key." : "An access token of a server admin account (on a node: mx.py token NAME saves one in private/panel_admin_token). Saved on the server (chmod 600), never shown again." }),
+    admin_user: input("admin_user", "…or a server admin's username", { placeholder: "admin" }),
+    admin_password: input("admin_password", "and password", { secret: true, help: "The panel signs in once to make its own key. The password isn't saved." }),
+    media_path: input("media_path", "Media folder (optional)", { placeholder: "/var/lib/synapse/media_store", help: "For the disk-space figures, as the panel sees it." }),
+    data_path: input("data_path", "Data folder (optional)", { placeholder: "/var/lib/synapse" }),
+    outside_checks: check("outside_checks", "Daily checks for Synapse updates and advisories", "Reads GitHub's public release pages; sends nothing about the server."),
+    federation_enabled: check("federation_enabled", "Federation is on in its homeserver.yaml"),
+    calls_enabled: check("calls_enabled", "Voice and video calls (show call warnings and counts on the Overview)"),
+    livekit_url: input("livekit_url", "LiveKit address (optional)", { placeholder: "http://127.0.0.1:7880" }),
+    livekit_api_key: input("livekit_api_key", "LiveKit API key (optional)"),
+    livekit_secret: input("livekit_secret", "LiveKit API secret (optional)", { secret: true, help: editing && x.has_livekit_secret ? "One is saved. Leave empty to keep it." : "Saved on the server (chmod 600), used only to sign call tokens." }),
+    clear_livekit_secret: editing && x.has_livekit_secret ? check("clear_livekit_secret", "Delete the saved LiveKit secret") : null,
+    rtc_jwt_url: input("rtc_jwt_url", "Call sign-in service address (optional)", { placeholder: "from .well-known", help: "lk-jwt-service. Empty: found from the server's .well-known." }),
+    skip_check: check("skip_check", "Save even if the panel can't check it now", "Normally the panel checks the address and key first and refuses to save if they don't work."),
+  };
+  const err = h("div", {});
+  const btn = h("button", { class: "primary", type: "submit" }, editing ? "Save changes" : "Check and add");
+  const group = (title, ...keys) => h("fieldset", {}, h("legend", {}, title), keys.flatMap((k) => f[k] ? f[k].nodes : []));
+  return h("div", {},
+    h("h1", {}, editing ? `Edit ${x.server_name}` : "Add a server"),
+    editing ? h("p", { class: "muted" }, "Id ", h("span", { class: "mono" }, x.id), ". Its records (activity log, figures, invite notes) stay as they are.") : null,
+    h("form", {
+      class: "box server-form",
+      onsubmit: async (e) => {
+        e.preventDefault(); err.replaceChildren(); btn.disabled = true;
+        const body = {};
+        for (const it of Object.values(f)) if (it) body[it.key] = it.check ? it.el.checked : it.el.value.trim();
+        try {
+          const res = await api("POST", editing ? `/api/manage/servers/${encodeURIComponent(x.id)}` : "/api/manage/servers", body);
+          f.admin_token.el.value = f.admin_password.el.value = f.livekit_secret.el.value = "";
+          toast((editing ? "Saved " : "Added ") + res.server_name + (res.checked ? ` (Synapse ${(res.checked.synapse || "").split(" ")[0]}, key of ${res.checked.user_id})` : " (not checked)"));
+          await loadMe();
+          if (!editing) state.cur = res.id;
+          location.hash = "#/servers";
+          render();
+        } catch (ex) { err.replaceChildren(h("div", { class: "notice bad" }, ex.message)); btn.disabled = false; err.scrollIntoView({ block: "nearest" }); }
+      },
+    }, err,
+      group("Server", "id", "server_name", "synapse_url", "public_host"),
+      group("Admin key", "admin_token", "admin_user", "admin_password"),
+      group("Disk space", "media_path", "data_path"),
+      group("Checks and federation", "outside_checks", "federation_enabled"),
+      group("Calls", "calls_enabled", "livekit_url", "livekit_api_key", "livekit_secret", "clear_livekit_secret", "rtc_jwt_url"),
+      f.skip_check.nodes,
+      h("div", { class: "dialog-buttons" }, h("button", { type: "button", onclick: () => { location.hash = "#/servers"; } }, "Cancel"), btn)));
+}
 
 start();

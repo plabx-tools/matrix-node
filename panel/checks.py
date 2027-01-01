@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from .config import Config
 from .store import Store, now_ms
 from .synapse import Synapse, SynapseError, q
+from .federation import FederationFiles
 
 DAY_MS = 24 * 3600 * 1000
 
@@ -27,7 +28,7 @@ def version_tuple(v: str | None) -> tuple:
 
 
 def fetch_json(url: str, timeout: float = 8) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": "matrix-panel", "Accept": "application/json"})
+    req = urllib.request.Request(url, headers={"User-Agent": "matrix-node", "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context()) as r:
         return json.loads(r.read() or b"{}")
 
@@ -303,9 +304,11 @@ class Checks:
                 raise ValueError("No signing keys")
             left = (keys.get("valid_until_ts", 0) - now_ms()) / DAY_MS
             return f"{len(keys['verify_keys'])} key(s), valid for {left:.0f} more days"
-        check("Server signing keys", signing_keys)
+        fed_on = FederationFiles(self.cfg.federation_dir, self.cfg.id).is_on(self.cfg.federation_enabled)
+        if fed_on:  # only other servers ask for these; a private server doesn't publish them
+            check("Server signing keys", signing_keys)
 
-        if self.cfg.federation_enabled:
+        if fed_on:
             def fed():
                 base = self._discover(self.cfg.server_name)
                 ver = fetch_json(f"https://{base}/_matrix/federation/v1/version").get("server", {})

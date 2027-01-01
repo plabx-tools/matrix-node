@@ -27,6 +27,7 @@ class FakeSynapse:
         self.notices = []
         self.blocked_rooms = set()
         self.calls = []
+        self.spec_versions = ["v1.11", "v1.12", "v1.13"]
         self.signup_rule = "invite"  # "invite", "open" or "off": how /register answers
         self.redactions = {}  # redact id -> {"user": ..., "status": ...}
         self.media_by_user = {}  # user id -> number of files
@@ -126,7 +127,7 @@ class FakeSynapse:
             self.tokens[tok] = uid
             return 200, {"access_token": tok, "user_id": uid, "device_id": "PANEL"}
         if path == "/_matrix/client/versions":
-            return 200, {"versions": ["v1.11", "v1.12", "v1.13"], "unstable_features": {
+            return 200, {"versions": list(self.spec_versions), "unstable_features": {
                 "org.matrix.msc4186": True, "org.matrix.msc3916.stable": True, "off.feature": False, **self.rtc_features}}
         if path == "/.well-known/matrix/client":
             wk = {"m.homeserver": {"base_url": f"https://{self.server}"}}
@@ -144,6 +145,8 @@ class FakeSynapse:
             return 200, {"verify_keys": {"ed25519:a_x": {"key": "x"}}, "valid_until_ts": now() + 5 * DAY}
         if not who:
             return err(401, "M_UNKNOWN_TOKEN", "Unknown token")
+        if path == "/_matrix/client/v3/account/whoami":
+            return 200, {"user_id": who}
         if path == "/_matrix/client/v3/logout":
             self.tokens = {k: v for k, v in self.tokens.items() if v != who}
             return 200, {}

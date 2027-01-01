@@ -1,6 +1,7 @@
 """The panel's web server: sign-in, the JSON API the page uses, and the page itself."""
 import json
 import mimetypes
+import os
 import re
 import secrets
 import shutil
@@ -11,10 +12,15 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from . import opauth
+from .guard import Locked, LoginGuard
 from .calls import CallMonitor
 from .checks import DAY_MS, Checks, ms, version_tuple
-from .config import Config
+from .config import Config, make_config
+from .federation import MAX_SERVERS, NOTE_LEN, FederationFiles, allowed_list, clean_name
 from .qr import qr_svg
+from .serverstore import (FIELDS, ID_RE, MAX_ADDED, RESERVED_IDS, FormError, ServerStore, StoreError, clean_entry,
+                          clean_secret, delete_db, delete_file)
 from .store import Store, now_ms
 from .synapse import Synapse, SynapseError, q
 
@@ -22,6 +28,13 @@ STATIC = Path(__file__).parent / "static"
 COOKIE = "panel_sid"
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
        "font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+# Actions that would break the account the panel works with (yours, or the server's admin key) if done to it.
+GUARDED = ("unadmin", "lock", "suspend", "deactivate", "remove", "reset_password", "delete_device")
+# The names the panel answers to: localhost (an SSH tunnel) and, if set, its public name (through Caddy on this
+# machine). Anything else (the server's IP, or a website that points its own name at 127.0.0.1 to reach your tunnel:
+# DNS rebinding) is refused.
+LOCAL_HOST = re.compile(r"^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$", re.IGNORECASE)
+LOOPBACK_BINDS = ("127.0.0.1", "localhost", "::1")
 USER_ID = re.compile(r"^@[a-z0-9._=\-/+]+:[A-Za-z0-9.\-]+(:\d+)?$")
 LOCALPART = re.compile(r"^[a-z0-9._=\-/+]{1,64}$")
 
@@ -33,7 +46,8 @@ class ApiError(Exception):
 
 
 class Sessions:
-    """Admin sign-ins, kept in memory. The Synapse token never reaches the browser."""
+    """Sign-ins, kept in memory. The Synapse token never reaches the browser. An operator sign-in (the panel's own
+    account) has no token and no home: it works on every server through that server's admin key."""
 
     def __init__(self, hours: int):
         self.max_age = hours * 3600
@@ -41,10 +55,11 @@ class Sessions:
         self.items: dict[str, dict] = {}
         self.lock = threading.Lock()
 
-    def create(self, user_id: str, token: str) -> str:
+    def create(self, user_id: str, token: str | None, home: str | None = "main") -> str:
+        """home: the id of the server this admin signed in on (their token works there only)."""
         sid = secrets.token_urlsafe(32)
         with self.lock:
-            self.items[sid] = {"user_id": user_id, "token": token, "created": time.time(), "last": time.time()}
+            self.items[sid] = {"user_id": user_id, "token": token, "home": home, "created": time.time(), "last": time.time()}
         return sid
 
     def get(self, sid: str | None) -> dict | None:
@@ -65,23 +80,51 @@ class Sessions:
         with self.lock:
             return self.items.pop(sid, None)
 
-    def any_token(self) -> str | None:
+    def drop_user(self, user_id: str, keep: str | None = None) -> int:
+        """Signs user_id out everywhere but the session keep. How many it ended."""
         with self.lock:
-            live = sorted(self.items.values(), key=lambda s: s["last"], reverse=True)
+            gone = [sid for sid, s in self.items.items() if s["user_id"] == user_id and sid != keep]
+            for sid in gone:
+                del self.items[sid]
+        return len(gone)
+
+    def any_token(self, home: str | None = None) -> str | None:
+        """The newest signed-in admin token, for one server (home) or any."""
+        with self.lock:
+            live = sorted((s for s in self.items.values() if s.get("token") and (home is None or s.get("home") == home)),
+                          key=lambda s: s["last"], reverse=True)
         return live[0]["token"] if live else None
 
 
 class Panel:
-    def __init__(self, cfg: Config, store: Store, background_token: str | None = None):
+    def __init__(self, cfg: Config, store: Store, background_token: str | None = None,
+                 sessions: Sessions | None = None, operators: tuple[str, ...] = ()):
         self.cfg = cfg
         self.store = store
-        self.sessions = Sessions(cfg.session_hours)
+        # Shared by every server when one panel manages several (see Hub).
+        self.sessions = sessions or Sessions(cfg.session_hours)
+        self.operators = tuple(operators)
         self.background_token = background_token
         self.rtc = CallMonitor(cfg, store)
-        self.checks = Checks(cfg, store, lambda: self.background_token or self.sessions.any_token(), calls=self.rtc)
-        # Slow down password guessing: a short pause after each failed sign-in.
-        self.failed_logins = 0
-        self.login_delay = 1.0  # seconds per recent failure, up to 5
+        self.fed = FederationFiles(cfg.federation_dir, cfg.id)
+        # The other servers on this node, by server name (set by Hub.build), so the page can suggest them and say
+        # whether they allow this one back.
+        self.siblings: dict[str, FederationFiles] = {}
+        self.checks = Checks(cfg, store, lambda: self.background_token or self.sessions.any_token(cfg.id), calls=self.rtc)
+        # Slow down password guessing: a pause after each failed sign-in (see LoginGuard for the lockout).
+        self.login_delay = 1.0  # seconds per recent failure from the same address, up to 5
+
+    def service_user(self) -> str | None:
+        """The account behind the panel's admin key for this server (normally @admin:<server>). Asked once."""
+        if not self.background_token:
+            return None
+        if not getattr(self, "_service_user", None):
+            try:
+                self._service_user = Synapse(self.cfg.synapse_url, self.background_token).get(
+                    "/_matrix/client/v3/account/whoami")["user_id"]
+            except (SynapseError, KeyError, OSError):
+                return f"@admin:{self.cfg.server_name}"  # the usual name; asked again next time
+        return self._service_user
 
     def invite_link(self, token: str) -> str:
         return "peerchat://join?" + urllib.parse.urlencode({"s": self.cfg.server_name, "code": token})
@@ -105,8 +148,6 @@ class Panel:
             r = anon.login(user, password)
         except SynapseError as e:
             if e.errcode == "M_FORBIDDEN":
-                self.failed_logins += 1
-                time.sleep(min(5.0, self.failed_logins * self.login_delay))
                 raise ApiError(401, "Wrong username or password.")
             raise
         s = Synapse(self.cfg.synapse_url, r["access_token"])
@@ -117,9 +158,11 @@ class Panel:
         if not admin:
             s.logout()
             raise ApiError(403, "That account isn't a server admin.")
-        self.failed_logins = 0
+        if self.operators and r["user_id"] not in self.operators:
+            s.logout()
+            raise ApiError(403, "That account can't use this panel. Sign in with an operator account.")
         self.store.log(r["user_id"], "Signed in")
-        return self.sessions.create(r["user_id"], r["access_token"]), {"user_id": r["user_id"]}
+        return self.sessions.create(r["user_id"], r["access_token"], self.cfg.id), {"user_id": r["user_id"]}
 
     def overview(self, sess, s: Synapse, body, query):
         users = s.get("/_synapse/admin/v2/users", limit=1, guests=False).get("total", 0)
@@ -306,6 +349,7 @@ class Panel:
         u.pop("threepids", None)
         u.pop("external_ids", None)
         u["is_me"] = uid == sess["user_id"]
+        u["panel_account"] = uid == self.service_user()
         u["removing"] = uid in self.store.get("removals", {})
         use = self.store.invite_uses().get(uid)
         if use:
@@ -317,8 +361,11 @@ class Panel:
         uid = self.user_id(uid)
         action = body.get("action")
         me = sess["user_id"]
-        if uid == me and action in ("unadmin", "lock", "suspend", "deactivate", "remove"):
+        if uid == me and action in GUARDED:
             raise ApiError(400, "You can't do that to your own account.")
+        if action in GUARDED and uid == self.service_user():
+            raise ApiError(400, "The panel manages this server with this account, so it can't be changed here. "
+                                "Changing it would stop the panel's admin key from working.")
         base = f"/_synapse/admin/v2/users/{q(uid)}"
         result = {}
         if action in ("admin", "unadmin"):
@@ -521,7 +568,69 @@ class Panel:
             k = known.get(d["destination"], {})
             rows.append({**d, "software": k.get("software"), "version": k.get("version"), "reachable": k.get("reachable"),
                          "error": k.get("error"), "first_seen": k.get("first_seen"), "last_checked": k.get("last_checked")})
-        return {"enabled": self.cfg.federation_enabled, "destinations": rows, "selfcheck": self.store.get("selfcheck")}
+        wanted, applied = self.fed.wanted(), self.fed.applied()
+        pending = bool(wanted["requested_ts"]) and (applied or {}).get("request_ts") != wanted["requested_ts"]
+        on = self.fed.is_on(self.cfg.federation_enabled)
+        mine = self.cfg.server_name
+        siblings = [{"name": n, "allows_us": mine in f.allowed_now()} for n, f in sorted(self.siblings.items())]
+        # Rooms anyone on an allowed server could join by their address: public and not "local only".
+        open_rooms = []
+        if on or wanted["enabled"]:
+            try:
+                rooms = s.all_pages("/_synapse/admin/v1/rooms", "rooms", cap=1000)
+            except SynapseError:
+                rooms = []
+            open_rooms = [{"room_id": r.get("room_id"), "name": r.get("name") or r.get("canonical_alias") or r.get("room_id"),
+                           "members": r.get("joined_local_members")}
+                          for r in rooms if r.get("join_rules") == "public" and r.get("federatable") is not False]
+        return {"enabled": on, "server_name": mine, "destinations": rows, "selfcheck": self.store.get("selfcheck"),
+                "managed": self.fed.managed, "wanted": wanted, "applied": applied, "pending": pending,
+                "siblings": siblings, "open_rooms": open_rooms}
+
+    def federation_change(self, sess, s, body, query):
+        """Turn federation on or off, or add, allow, block or remove one server. Saved for the node to apply."""
+        if not self.fed.managed:
+            raise ApiError(409, "This node can't change federation from the panel yet. Run mx.py sync and install-node.sh on it.")
+        w = self.fed.wanted()
+        servers = [x for x in w["servers"] if isinstance(x, dict) and x.get("name")]
+        action = body.get("action")
+        who = sess["user_id"]
+        if action in ("on", "off"):
+            w["enabled"] = action == "on"
+            self.store.log(who, "Turned federation on" if w["enabled"] else "Turned federation off",
+                           None, ", ".join(allowed_list(servers)) or "no servers allowed")
+        else:
+            try:
+                name = clean_name(body.get("name", ""))
+            except ValueError as e:
+                raise ApiError(400, str(e))
+            found = next((x for x in servers if x["name"] == name), None)
+            if action == "add":
+                if name == self.cfg.server_name:
+                    raise ApiError(400, "That's this server.")
+                if found:
+                    raise ApiError(409, f"{name} is already on the list.")
+                if len(servers) >= MAX_SERVERS:
+                    raise ApiError(400, f"The list holds at most {MAX_SERVERS} servers.")
+                note = str(body.get("note") or "").strip()[:NOTE_LEN] or None
+                servers.append({"name": name, "enabled": True, "note": note, "added_by": who, "added_ts": now_ms()})
+                self.store.log(who, "Allowed a server to federate", name, note)
+            elif not found:
+                raise ApiError(404, f"{name} isn't on the list.")
+            elif action in ("allow", "block"):
+                found["enabled"] = action == "allow"
+                self.store.log(who, "Allowed a server to federate" if found["enabled"] else "Stopped federating with a server", name)
+            elif action == "remove":
+                servers.remove(found)
+                self.store.log(who, "Removed a server from the federation list", name)
+            else:
+                raise ApiError(400, "Unknown action.")
+        w["servers"] = sorted(servers, key=lambda x: x["name"])
+        try:
+            self.fed.save(w, who)
+        except OSError as e:
+            raise ApiError(500, f"Couldn't save the change: {e.strerror or e}")
+        return self.federation(sess, s, {}, {})
 
     def destination_rooms(self, sess, s, body, query, dest):
         return s.get(f"/_synapse/admin/v1/federation/destinations/{q(dest)}/rooms", limit=100)
@@ -558,15 +667,496 @@ ROUTES = [
     ("GET", r"/api/versions", "versions"),
     ("POST", r"/api/checks", "run_checks"),
     ("GET", r"/api/federation", "federation"),
+    ("POST", r"/api/federation/change", "federation_change"),
     ("GET", r"/api/federation/([^/]+)/rooms", "destination_rooms"),
     ("POST", r"/api/federation/([^/]+)/reset", "reset_destination"),
 ]
 COMPILED = [(m, re.compile("^" + p + "$"), h) for m, p, h in ROUTES]
 
 
-def make_handler(panel: Panel):
+class Hub:
+    """One panel for several Matrix servers on one node. Each server keeps its own Panel (settings, records, checks);
+    the hub shares one sign-in between them and sends each request to the server it names (/api/s/<id>/...)."""
+
+    def __init__(self, panels: list[Panel], bind: str, port: int, session_hours: int, operator_file: str | None = None,
+                 public_name: str | None = None, trusted_proxies: tuple[str, ...] = ("127.0.0.1", "::1")):
+        # Replaced as a whole (never changed in place) when the operator adds or removes a server, so a request
+        # going through the old dict isn't disturbed.
+        self.panels = {p.cfg.id: p for p in panels}
+        # Adding and removing servers (set by Hub.build): the panel's own list, the servers file's servers (including
+        # any removed here), and how to read an admin key. None: the Servers page only lists them.
+        self.server_store: ServerStore | None = None
+        self.file_cfgs: dict[str, Config] = {}
+        self.token_for = lambda c: None
+        self.operators: tuple[str, ...] = ()
+        self.manage_lock = threading.Lock()
+        self.started = False
+        # Set: the panel's own operator account signs in (no Matrix account can), and every server is managed with
+        # its admin key. Unset: a Matrix server admin signs in, as before.
+        self.operator_file = operator_file
+        self.login_delay = 1.0
+        self.login_lock = threading.Lock()  # one operator password check at a time (scrypt is heavy)
+        # Set: the panel also answers at https://<public_name>, through a reverse proxy (Caddy) at one of
+        # trusted_proxies, which must set X-Forwarded-For and X-Forwarded-Proto. Sign-in then has a lockout.
+        self.public_name = (public_name or "").strip().lower() or None
+        self.trusted_proxies = tuple(trusted_proxies)
+        self.guard = LoginGuard()
+        self.first = panels[0]
+        self.bind, self.port, self.session_hours = bind, port, session_hours
+        self.sessions = self.first.sessions
+        for p in panels:
+            p.sessions = self.sessions
+
+    @staticmethod
+    def build(cfgs, operators=(), token_for=None, operator_file=None, public_name=None,
+              trusted_proxies=("127.0.0.1", "::1"), servers_store: str | None = None) -> "Hub":
+        """cfgs: the servers from the servers file (or environment). servers_store: the panel's own folder for
+        servers added or removed on the Servers page (see serverstore.py); those changes are applied on top."""
+        token_for = token_for or (lambda c: None)
+        sessions = Sessions(cfgs[0].session_hours)
+        bind, port, hours = cfgs[0].bind, cfgs[0].port, cfgs[0].session_hours
+        active = list(cfgs)
+        store = ServerStore(servers_store) if servers_store else None
+        if store:
+            try:
+                data = store.read()
+            except StoreError as e:
+                raise SystemExit(f"{e}. Fix or remove it (it lists the servers added or removed in the panel).")
+            ids = {c.id for c in cfgs}
+            active = [c for c in cfgs if c.id not in data["removed"]]
+            for sid, entry in data["added"].items():
+                if sid in ids:
+                    print(f"Warning: server {sid} added in the panel has the same id as one in the servers file; "
+                          "using the servers file's.", flush=True)
+                    continue
+                active.append(make_config(store.settings(sid, entry), sid, bind, port, hours, source="panel"))
+            if not active:
+                print("Warning: every server was removed in the panel; showing the servers file's again.", flush=True)
+                active = list(cfgs)
+        panels = [Panel(c, Store(c.db_path), background_token=token_for(c), sessions=sessions, operators=operators)
+                  for c in active]
+        hub = Hub(panels, bind, port, hours, operator_file, public_name, trusted_proxies)
+        hub.server_store, hub.token_for, hub.operators = store, token_for, tuple(operators)
+        hub.file_cfgs = {c.id: c for c in cfgs}
+        hub._relink()
+        return hub
+
+    def _relink(self):
+        """After the list of servers changes: who is first, and each server's view of the others (federation)."""
+        panels = list(self.panels.values())
+        self.first = panels[0]
+        for p in panels:
+            p.siblings = {o.cfg.server_name: o.fed for o in panels if o is not p}
+
+    def panel(self, sid: str | None) -> Panel:
+        if sid is None:
+            return self.first
+        p = self.panels.get(sid)
+        if not p:
+            raise ApiError(404, "No such server.")
+        return p
+
+    def operator_login(self, body: dict) -> tuple[str, dict]:
+        user, password = str(body.get("user", "")).strip(), str(body.get("password", ""))
+        if not user or not password:
+            raise ApiError(400, "Type the operator username and password.")
+        with self.login_lock:
+            ok = opauth.verify(self.operator_file, user, password)
+        if not ok:
+            raise ApiError(401, "Wrong username or password.")
+        for p in self.panels.values():
+            p.store.log(user, "Signed in (operator)")
+        return self.sessions.create(user, None, None), {"user_id": user}
+
+    def guarded_login(self, body: dict, ip: str, public: bool, login, delay: float, log_ok: bool = True) -> tuple[str, dict]:
+        """Runs login(body) inside the lockout. A wrong password waits a little longer each time from the same
+        address; too many lock the address out, and (from the internet) too many for one account pause it."""
+        user, password = str(body.get("user", "")).strip(), str(body.get("password", ""))
+        if not user or not password:
+            return login(body)   # asks for both; no password checked, so no attempt counted
+        try:
+            ticket = self.guard.begin(ip, user, public)
+        except Locked as e:
+            if e.new:
+                self._log_all("Sign-in locked for an address", ip, "too many wrong passwords; 15 minutes")
+            raise ApiError(429, (f"Signing in to this account from the internet is paused for {e.minutes} min after "
+                                 "many wrong passwords. You can still sign in through an SSH tunnel.") if e.account
+                           else f"Too many sign-in attempts. Try again in {e.minutes} min.")
+        try:
+            result = login(body)
+        except ApiError as e:
+            wrong = e.status == 401
+            if wrong and self.guard.done(ticket, user, public, ok=False):
+                self._log_all("Internet sign-in paused", user, "20 wrong passwords in an hour; 1 hour")
+            if wrong:
+                time.sleep(min(5.0, self.guard.failures(ip) * delay))
+            else:
+                self.guard.done(ticket, user, public, ok=True)   # not a wrong password (e.g. not an admin)
+            raise
+        except Exception:
+            self.guard.done(ticket, user, public, ok=True)       # Synapse down etc.: no password was judged
+            raise
+        self.guard.done(ticket, user, public, ok=True)
+        if public and log_ok:
+            self._log_all("Signed in from the internet", user, ip)
+        return result
+
+    def change_password(self, sess: dict, sid: str, body: dict, ip: str, public: bool) -> dict:
+        """The signed-in operator picks a new password. The current one is asked for again (and counts in the lockout,
+        so a stolen session can't guess it), the file is rewritten, and every other session is signed out."""
+        if not self.operator_file or sess.get("token"):
+            raise ApiError(400, "Only the panel's operator account has a password here. Change a Matrix password in a Matrix app.")
+        current, new = str(body.get("current", "")), str(body.get("new", ""))
+        if not current:
+            raise ApiError(400, "Type your current password.")
+        if new != str(body.get("repeat", "")):
+            raise ApiError(400, "The two new passwords differ.")
+        problem = opauth.password_problem(new)
+        if problem:
+            raise ApiError(400, problem)
+        if new == current:
+            raise ApiError(400, "That's the password you have now.")
+        user = sess["user_id"]
+        try:
+            self.guarded_login({"user": user, "password": current}, ip, public, self._check_operator, self.login_delay,
+                               log_ok=False)
+        except ApiError as e:
+            if e.status == 401:   # 401 would sign the page out; this is only a wrong current password
+                raise ApiError(403, "Your current password is wrong.")
+            raise
+        with self.login_lock:
+            entry = opauth.read_file(self.operator_file)
+            if not entry or entry[0] != user:
+                raise ApiError(409, "The operator account changed on the server. Sign in again.")
+            try:
+                opauth.write_file(self.operator_file, user, new)
+            except OSError:
+                raise ApiError(503, "The panel can't save a new password here (its operator file is read-only). "
+                                    "Use mx.py operator set on the server.")
+        ended = self.sessions.drop_user(user, keep=sid)
+        self._log_all("Changed the operator password", user, f"from {ip}" + (f"; signed out {ended} other session(s)" if ended else ""))
+        return {"signed_out": ended}
+
+    def _check_operator(self, body: dict):
+        with self.login_lock:
+            ok = opauth.verify(self.operator_file, body["user"], body["password"])
+        if not ok:
+            raise ApiError(401, "Wrong password.")
+        return None
+
+    def _log_all(self, action: str, target: str | None, detail: str | None):
+        for p in self.panels.values():
+            p.store.log("panel", action, target, detail)
+
+    def servers(self) -> list[dict]:
+        return [{"id": p.cfg.id, "server_name": p.cfg.server_name} for p in self.panels.values()]
+
+    def token(self, p: Panel, sess: dict) -> str:
+        """The admin's own token on the server they signed in on; the panel's admin key for the others (and for every
+        server when the operator signed in)."""
+        if sess.get("token") and sess.get("home", self.first.cfg.id) == p.cfg.id:
+            return sess["token"]
+        if p.background_token:
+            return p.background_token
+        raise ApiError(503, f"The panel has no admin key for {p.cfg.server_name}. Set its admin_token_file.")
+
+    def summary(self, sess: dict) -> dict:
+        """One line per server for the All servers page."""
+        rows = []
+        for p in self.panels.values():
+            row = {"id": p.cfg.id, "server_name": p.cfg.server_name, "signup_locked": p.store.signup_locked()}
+            try:
+                s = Synapse(p.cfg.synapse_url, self.token(p, sess))
+                row["users"] = s.get("/_synapse/admin/v2/users", limit=1, guests=False).get("total", 0)
+                row["rooms"] = s.get("/_synapse/admin/v1/rooms", limit=1).get("total_rooms", 0)
+                row["valid_invites"] = len(s.get("/_synapse/admin/v1/registration_tokens", valid=True).get("registration_tokens", []))
+                row["rule"] = p.signup_rule(s)
+                row["synapse"] = s.get("/_synapse/admin/v1/server_version").get("server_version")
+                row["ok"] = True
+            except (ApiError, SynapseError, OSError) as e:
+                row["ok"], row["error"] = False, str(e)
+            err = p.store.get("last_error")
+            if err and now_ms() - err["ts"] < DAY_MS:
+                row["check_problem"] = err["text"]
+            rows.append(row)
+        return {"servers": rows}
+
+    # ---- adding and removing servers (the Servers page; the operator only) ----
+
+    def manage_problem(self, sess: dict) -> str | None:
+        """Why this session can't add or remove servers, or None."""
+        if not self.operator_file or sess.get("token"):
+            return "Only the panel's operator account can add or remove servers (set operator_file; see README, Signing in)."
+        if not self.server_store:
+            return "The panel has no folder of its own for servers (servers_store). See README, Adding and removing servers."
+        return None
+
+    def _need_manage(self, sess: dict):
+        problem = self.manage_problem(sess)
+        if problem:
+            raise ApiError(403, problem)
+        if not self.server_store.writable():
+            raise ApiError(503, f"The panel can't write its servers folder {self.server_store.dir}. "
+                                "It must belong to the panel's user (uid 10001).")
+
+    @staticmethod
+    def _describe(p: "Panel", many: bool) -> dict:
+        c = p.cfg
+        return {"id": c.id, "source": c.source, "removable": many, **{k: getattr(c, k) for k in FIELDS},
+                "has_key": bool(p.background_token), "has_livekit_secret": bool(c.livekit_secret_file)}
+
+    def manage_list(self, sess: dict) -> dict:
+        panels = list(self.panels.values())
+        removed = self.server_store.read()["removed"] if self.server_store else []
+        return {"can_manage": self.manage_problem(sess) is None, "why_not": self.manage_problem(sess),
+                "folder": str(self.server_store.dir) if self.server_store else None,
+                "servers": [self._describe(p, len(panels) > 1) for p in panels],
+                "hidden": [{"id": c.id, "server_name": c.server_name} for sid, c in self.file_cfgs.items()
+                           if sid in removed and sid not in self.panels]}
+
+    def _check_server(self, url: str, server_name: str, token: str) -> dict:
+        """Does this admin key work on that Synapse, for that server name, as a server admin? Raises ApiError(400).
+        Never 401: that would sign the page out."""
+        s = Synapse(url, token, timeout=10)
+        try:
+            who = s.get("/_matrix/client/v3/account/whoami").get("user_id", "")
+        except SynapseError as e:
+            if e.errcode == "PANEL_UNREACHABLE":
+                raise ApiError(400, f"Can't reach Synapse at {url}. Check the address (as this panel reaches it).")
+            if e.status == 401:
+                raise ApiError(400, "That Synapse doesn't accept this admin key (it's wrong, or was signed out).")
+            raise ApiError(400, f"Synapse at {url} answered: {e}")
+        if not who.endswith(":" + server_name):
+            raise ApiError(400, f"That key belongs to {who or 'an unknown account'}, not an account on {server_name}. "
+                                "Check the server name and the key.")
+        try:
+            s.get("/_synapse/admin/v2/users", limit=1)
+            version = s.get("/_synapse/admin/v1/server_version").get("server_version")
+        except SynapseError as e:
+            if e.status in (401, 403):
+                raise ApiError(400, f"{who} isn't a server admin on {server_name}, so the panel can't manage it with this key.")
+            raise ApiError(400, f"Synapse at {url} answered: {e}")
+        return {"user_id": who, "synapse": version}
+
+    def _key_from_form(self, body: dict, url: str) -> str | None:
+        """An admin key from the form: pasted, or made by signing in as a server admin (the password isn't kept)."""
+        token = clean_secret(body.get("admin_token"), "admin key")
+        user, password = str(body.get("admin_user") or "").strip(), str(body.get("admin_password") or "")
+        if token or not (user and password):
+            return token
+        try:
+            r = Synapse(url, timeout=10).login(user, password)
+        except SynapseError as e:
+            if e.errcode == "PANEL_UNREACHABLE":
+                raise ApiError(400, f"Can't reach Synapse at {url}. Check the address (as this panel reaches it).")
+            raise ApiError(400, "That Synapse refused the username and password." if e.status in (401, 403)
+                           else f"Signing in there failed: {e}")
+        return r.get("access_token")
+
+    def _new_panel(self, cfg: Config) -> "Panel":
+        return Panel(cfg, Store(cfg.db_path), background_token=self.token_for(cfg), sessions=self.sessions,
+                     operators=self.operators)
+
+    def _swap(self, panels: dict):
+        self.panels = panels
+        self._relink()
+
+    def _log_manage(self, sess: dict, action: str, target: str, detail: str | None = None):
+        """In every server's activity log, as the panel-wide change it is."""
+        for p in self.panels.values():
+            p.store.log(sess["user_id"], action, target, detail)
+
+    def add_server(self, sess: dict, body: dict) -> dict:
+        self._need_manage(sess)
+        st = self.server_store
+        sid = str(body.get("id") or "").strip().lower()
+        if not ID_RE.match(sid) or sid in RESERVED_IDS:
+            raise ApiError(400, "Give it a short id: lower-case letters, digits and dashes, like delta or chat-2"
+                                + (f" ({sid} is used by the panel itself)." if sid in RESERVED_IDS else "."))
+        try:
+            entry = clean_entry(body)
+            secret = clean_secret(body.get("livekit_secret"), "LiveKit secret")
+            token = self._key_from_form(body, entry["synapse_url"])
+        except FormError as e:
+            raise ApiError(400, str(e))
+        if not token:
+            raise ApiError(400, "Paste an admin access token, or give a server admin's username and password.")
+        with self.manage_lock:
+            data = st.read()
+            if sid in self.panels or sid in self.file_cfgs:
+                raise ApiError(409, f"The id {sid} is taken" + (" by a server from the servers file (Show it again instead)."
+                                                                if sid in self.file_cfgs else "."))
+            if any(p.cfg.server_name == entry["server_name"] for p in self.panels.values()):
+                raise ApiError(409, f"{entry['server_name']} is already in the panel.")
+            if len(data["added"]) >= MAX_ADDED:
+                raise ApiError(400, f"The panel holds at most {MAX_ADDED} added servers.")
+            check = None if body.get("skip_check") else self._check_server(entry["synapse_url"], entry["server_name"], token)
+            try:
+                st.save_secret(st.token_path(sid), token)
+                if secret:
+                    st.save_secret(st.secret_path(sid), secret)
+                delete_db(st.db_path(sid))   # never inherit records left from an earlier server with this id
+                data["added"][sid] = entry
+                st.write(data)
+            except OSError as e:
+                raise ApiError(503, f"The panel couldn't save the server: {e.strerror}")
+            cfg = make_config(st.settings(sid, entry), sid, self.bind, self.port, self.session_hours, source="panel")
+            p = self._new_panel(cfg)
+            self._swap({**self.panels, sid: p})
+            if self.started:
+                p.checks.start()
+        self._log_manage(sess, "Added a server to the panel", entry["server_name"],
+                         f"id {sid}, Synapse {entry['synapse_url']}" + ("" if check else "; not checked"))
+        return {"id": sid, "server_name": entry["server_name"], "checked": check}
+
+    def edit_server(self, sess: dict, sid: str, body: dict) -> dict:
+        self._need_manage(sess)
+        st = self.server_store
+        old = self.panels.get(sid)
+        if not old:
+            raise ApiError(404, "No such server.")
+        if old.cfg.source != "panel":
+            raise ApiError(400, "This server's settings come from the servers file on the server; change them there "
+                                "(on a node: mx.py). You can remove it from the panel here.")
+        try:
+            entry = clean_entry(body)
+            secret = clean_secret(body.get("livekit_secret"), "LiveKit secret")
+            token = self._key_from_form(body, entry["synapse_url"])
+        except FormError as e:
+            raise ApiError(400, str(e))
+        key = token or old.background_token
+        if not key:
+            raise ApiError(400, "The panel has no admin key for this server. Paste one.")
+        with self.manage_lock:
+            if self.panels.get(sid) is not old:
+                raise ApiError(409, "The server changed meanwhile. Open it again.")
+            if any(p.cfg.server_name == entry["server_name"] for p in self.panels.values() if p is not old):
+                raise ApiError(409, f"{entry['server_name']} is already in the panel.")
+            check = None if body.get("skip_check") else self._check_server(entry["synapse_url"], entry["server_name"], key)
+            data = st.read()
+            try:
+                if token:
+                    st.save_secret(st.token_path(sid), token)
+                if secret:
+                    st.save_secret(st.secret_path(sid), secret)
+                if body.get("clear_livekit_secret") and not secret:
+                    delete_file(st.secret_path(sid))
+                data["added"][sid] = entry
+                st.write(data)
+            except OSError as e:
+                raise ApiError(503, f"The panel couldn't save the server: {e.strerror}")
+            cfg = make_config(st.settings(sid, entry), sid, self.bind, self.port, self.session_hours, source="panel")
+            p = self._new_panel(cfg)   # same records database as before
+            old.checks.stop()
+            self._swap({k: (p if k == sid else v) for k, v in self.panels.items()})
+            if self.started:
+                p.checks.start()
+        changed = [k for k in FIELDS if getattr(old.cfg, k) != getattr(cfg, k)] + (["admin key"] if token else []) \
+            + (["LiveKit secret"] if secret or body.get("clear_livekit_secret") else [])
+        self._log_manage(sess, "Changed a server's settings", entry["server_name"],
+                         (", ".join(changed) or "nothing changed") + ("" if check else "; not checked"))
+        return {"id": sid, "server_name": entry["server_name"], "checked": check}
+
+    def remove_server(self, sess: dict, sid: str, body: dict) -> dict:
+        """Takes a server out of the panel and deletes everything the panel kept about it. The confirmation must be
+        the whole server name, typed. The Matrix server itself is not touched."""
+        self._need_manage(sess)
+        st = self.server_store
+        p = self.panels.get(sid)
+        if not p:
+            raise ApiError(404, "No such server.")
+        name = p.cfg.server_name
+        if str(body.get("confirm", "")) != name:
+            raise ApiError(400, f"Type the whole server name, {name}, to remove it.")
+        with self.manage_lock:
+            if self.panels.get(sid) is not p:
+                raise ApiError(409, "The server changed meanwhile. Open it again.")
+            if len(self.panels) < 2:
+                raise ApiError(400, "This is the panel's only server. Add another one before removing it.")
+            data = st.read()
+            if p.cfg.source == "panel":
+                data["added"].pop(sid, None)
+            elif sid not in data["removed"]:
+                data["removed"].append(sid)
+            try:
+                st.write(data)
+            except OSError as e:
+                raise ApiError(503, f"The panel couldn't save the change: {e.strerror}")
+            self._swap({k: v for k, v in self.panels.items() if k != sid})
+            p.checks.stop()
+            deleted, kept = delete_db(p.cfg.db_path)
+            if p.cfg.source == "panel":
+                for f in (st.token_path(sid), st.secret_path(sid)):
+                    if os.path.exists(f):
+                        (deleted if delete_file(f) else kept).append(f)
+        self._log_manage(sess, "Removed a server from the panel", name,
+                         f"id {sid}; deleted its records and keys in the panel" + (f"; couldn't delete {len(kept)} file(s)" if kept else ""))
+        note = None if p.cfg.source == "panel" else ("It's still in the servers file, so it's hidden, not gone: "
+                                                     "Show again brings it back (with empty records).")
+        return {"removed": sid, "server_name": name, "deleted": len(deleted), "not_deleted": kept, "note": note}
+
+    def restore_server(self, sess: dict, sid: str) -> dict:
+        """Shows a servers-file server again after it was removed here. Its records start empty."""
+        self._need_manage(sess)
+        st = self.server_store
+        with self.manage_lock:
+            data = st.read()
+            cfg = self.file_cfgs.get(sid)
+            if not cfg or sid not in data["removed"] or sid in self.panels:
+                raise ApiError(404, "That server isn't hidden.")
+            data["removed"].remove(sid)
+            try:
+                st.write(data)
+            except OSError as e:
+                raise ApiError(503, f"The panel couldn't save the change: {e.strerror}")
+            p = self._new_panel(cfg)
+            self._swap({**self.panels, sid: p})
+            if self.started:
+                p.checks.start()
+        self._log_manage(sess, "Showed a server again", cfg.server_name, f"id {sid}, from the servers file")
+        return {"id": sid, "server_name": cfg.server_name}
+
+    def manage(self, method: str, path: str, body: dict, sess: dict) -> dict:
+        try:
+            return self._manage(method, path, body, sess)
+        except StoreError as e:
+            raise ApiError(503, str(e))
+
+    def _manage(self, method: str, path: str, body: dict, sess: dict) -> dict:
+        if path == "/api/manage/servers":
+            if method == "GET":
+                return self.manage_list(sess)
+            if method == "POST":
+                return self.add_server(sess, body)
+        m = re.match(r"^/api/manage/servers/([a-z0-9-]+)(/remove|/restore)?$", path)
+        if m and method == "POST":
+            sid, what = m.group(1), m.group(2)
+            if what == "/remove":
+                return self.remove_server(sess, sid, body)
+            if what == "/restore":
+                return self.restore_server(sess, sid)
+            return self.edit_server(sess, sid, body)
+        raise ApiError(404, "Not found.")
+
+    def start(self):
+        self.started = True
+        for p in self.panels.values():
+            p.checks.start()
+
+    def stop(self):
+        for p in self.panels.values():
+            p.checks.stop()
+
+
+SERVER_PATH = re.compile(r"^/api/s/([A-Za-z0-9-]+)(/.*)$")
+
+
+def make_handler(target):
+    hub = target if isinstance(target, Hub) else Hub([target], target.cfg.bind, target.cfg.port, target.cfg.session_hours)
+    public_origin = f"https://{hub.public_name}" if hub.public_name else None
+
     class Handler(BaseHTTPRequestHandler):
-        server_version = "matrix-panel"
+        server_version = "matrix-node"
         sys_version = ""
 
         def log_message(self, fmt, *args):  # quiet: no request logging with IDs in it
@@ -582,6 +1172,8 @@ def make_handler(panel: Panel):
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Cache-Control", "no-store")
+            if getattr(self, "public", False):
+                self.send_header("Strict-Transport-Security", "max-age=31536000")
             for k, v in (extra or {}).items():
                 self.send_header(k, v)
 
@@ -613,10 +1205,31 @@ def make_handler(panel: Panel):
             if self.headers.get("X-Panel") != "1":
                 return False
             origin = self.headers.get("Origin")
-            return origin is None or urllib.parse.urlparse(origin).netloc == self.headers.get("Host")
+            if origin is None:
+                return True
+            if self.public:
+                return origin.lower() == public_origin
+            o = urllib.parse.urlparse(origin)
+            return o.scheme == "http" and o.netloc == self.headers.get("Host") and bool(LOCAL_HOST.match(o.netloc))
 
         def _cookie(self, sid: str, max_age: int) -> dict:
-            return {"Set-Cookie": f"{COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"}
+            secure = "; Secure" if self.public else ""
+            return {"Set-Cookie": f"{COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}"}
+
+        def _where(self) -> tuple[str, bool] | None:
+            """(the client's address, came from the internet?), or None to refuse the request. Internet requests
+            must be for the public name and come through the trusted proxy over HTTPS; the proxy's X-Forwarded-For
+            (its last entry, the one it added) gives the client's address. A localhost request must not carry it."""
+            host = (self.headers.get("Host") or "").lower()
+            peer = self.client_address[0]
+            fwd = self.headers.get("X-Forwarded-For")
+            if LOCAL_HOST.match(host) and fwd is None:
+                return peer, False
+            if not hub.public_name or host not in (hub.public_name, hub.public_name + ":443"):
+                return None
+            if peer not in hub.trusted_proxies or not fwd or self.headers.get("X-Forwarded-Proto") != "https":
+                return None
+            return fwd.split(",")[-1].strip(), True
 
         # ---- dispatch ----
 
@@ -630,6 +1243,12 @@ def make_handler(panel: Panel):
             self._dispatch("DELETE")
 
         def _dispatch(self, method: str):
+            self.public = False
+            where = self._where()
+            if where is None:
+                return self._json(421, {"error": f"Open the panel at {public_origin or 'http://localhost'}"
+                                                 + ("" if public_origin else " through an SSH tunnel") + "."})
+            ip, self.public = where
             url = urllib.parse.urlparse(self.path)
             path = url.path
             if not path.startswith("/api/"):
@@ -637,36 +1256,69 @@ def make_handler(panel: Panel):
             try:
                 if method != "GET" and not self._same_origin():
                     raise ApiError(403, "Request refused.")
+                m_server = SERVER_PATH.match(path)
+                panel = hub.panel(m_server.group(1) if m_server else None)
+                if m_server:
+                    path = "/api" + m_server.group(2)
                 if path == "/api/login" and method == "POST":
-                    sid, data = panel.login(self._body())
-                    return self._json(200, data, self._cookie(sid, panel.cfg.session_hours * 3600))
-                sess = panel.sessions.get(self._sid())
+                    body = self._body()
+                    if hub.operator_file:
+                        sid, data = hub.guarded_login(body, ip, self.public, hub.operator_login, hub.login_delay)
+                        return self._json(200, {**data, "home": None}, self._cookie(sid, hub.session_hours * 3600))
+                    home = hub.panel(body.get("server") or None) if not m_server else panel
+                    sid, data = hub.guarded_login(body, ip, self.public, home.login, home.login_delay)
+                    return self._json(200, {**data, "home": home.cfg.id}, self._cookie(sid, hub.session_hours * 3600))
+                sess = hub.sessions.get(self._sid())
                 if path == "/api/me":
-                    return self._json(200, {"user_id": sess["user_id"], "server_name": panel.cfg.server_name} if sess else {"user_id": None})
+                    servers = hub.servers()
+                    sign_in = "operator" if hub.operator_file else "matrix"
+                    if not sess:
+                        return self._json(200, {"user_id": None, "servers": servers, "sign_in": sign_in})
+                    home = hub.panel(sess.get("home") or hub.first.cfg.id)
+                    return self._json(200, {"user_id": sess["user_id"], "home": home.cfg.id, "sign_in": sign_in,
+                                            "server_name": home.cfg.server_name, "servers": servers,
+                                            "manage": hub.manage_problem(sess) is None})
                 if not sess:
                     raise ApiError(401, "Please sign in.")
                 if path == "/api/logout" and method == "POST":
-                    panel.sessions.drop(self._sid())
-                    try:
-                        Synapse(panel.cfg.synapse_url, sess["token"]).logout()
-                    except SynapseError:
-                        pass
-                    panel.store.log(sess["user_id"], "Signed out")
+                    hub.sessions.drop(self._sid())
+                    if sess.get("token"):
+                        home = hub.panel(sess.get("home") or hub.first.cfg.id)
+                        try:
+                            Synapse(home.cfg.synapse_url, sess["token"]).logout()
+                        except SynapseError:
+                            pass
+                        home.store.log(sess["user_id"], "Signed out")
+                    else:
+                        for p in hub.panels.values():
+                            p.store.log(sess["user_id"], "Signed out (operator)")
                     return self._json(200, {}, self._cookie("", 0))
+                if path == "/api/password" and method == "POST":
+                    return self._json(200, hub.change_password(sess, self._sid(), self._body(), ip, self.public))
+                if path == "/api/servers" and method == "GET":
+                    return self._json(200, hub.summary(sess))
+                if path.startswith("/api/manage/") and not m_server:
+                    return self._json(200, hub.manage(method, path, self._body() if method != "GET" else {}, sess))
                 query = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
                 for m, pattern, name in COMPILED:
                     match = pattern.match(path)
                     if m == method and match:
                         args = [urllib.parse.unquote(a) for a in match.groups()]
                         body = self._body() if method != "GET" else {}
-                        s = Synapse(panel.cfg.synapse_url, sess["token"])
-                        return self._json(200, getattr(panel, name)(sess, s, body, query, *args))
+                        token = hub.token(panel, sess)
+                        s = Synapse(panel.cfg.synapse_url, token)
+                        try:
+                            return self._json(200, getattr(panel, name)(sess, s, body, query, *args))
+                        except SynapseError as e:
+                            if e.status == 401 and e.errcode == "M_UNKNOWN_TOKEN" and token != sess["token"]:
+                                raise ApiError(503, f"The panel's admin key for {panel.cfg.server_name} no longer works.")
+                            raise
                 raise ApiError(404, "Not found.")
             except ApiError as e:
-                self._json(e.status, {"error": str(e)})
+                self._json(e.status, {"error": str(e)}, {"Retry-After": "60"} if e.status == 429 else None)
             except SynapseError as e:
                 if e.status == 401 and e.errcode == "M_UNKNOWN_TOKEN":
-                    panel.sessions.drop(self._sid() or "")
+                    hub.sessions.drop(self._sid() or "")
                     return self._json(401, {"error": "Your session ended. Please sign in again."})
                 self._json(502 if e.status >= 500 else 400, {"error": str(e), "errcode": e.errcode})
             except Exception as e:  # never leak a stack trace to the page
@@ -689,8 +1341,10 @@ def make_handler(panel: Panel):
     return Handler
 
 
-def serve(panel: Panel):
-    httpd = ThreadingHTTPServer((panel.cfg.bind, panel.cfg.port), make_handler(panel))
+def serve(target):
+    """target: a Panel (one server) or a Hub (several)."""
+    bind, port = (target.bind, target.port) if isinstance(target, Hub) else (target.cfg.bind, target.cfg.port)
+    httpd = ThreadingHTTPServer((bind, port), make_handler(target))
     httpd.daemon_threads = True
     return httpd
 

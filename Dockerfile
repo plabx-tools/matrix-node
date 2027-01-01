@@ -1,4 +1,4 @@
-# matrix-panel: one small image, standard-library Python only.
+# matrix-node: one small image, standard-library Python only.
 FROM python:3.13-slim
 RUN useradd --system --uid 10001 --home /data panel && mkdir -p /data && chown panel /data
 WORKDIR /app

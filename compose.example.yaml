@@ -1,8 +1,8 @@
 # Add this service next to Synapse in your compose.yaml.
 # The port is published on the server's localhost ONLY: reach it with an SSH tunnel.
 services:
-  matrix-panel:
-    build: ./matrix-panel        # or the path where you cloned this repo
+  matrix-node:
+    build: ./matrix-node        # or the path where you cloned this repo
     restart: unless-stopped
     environment:
       PANEL_SERVER_NAME: chat.example.org
@@ -12,6 +12,8 @@ services:
       PANEL_FEDERATION_ENABLED: "false"
       # Optional: an admin access token so the daily checks and the sign-up lock work while nobody is signed in.
       # PANEL_ADMIN_TOKEN_FILE: /private/panel_admin_token
+      # Optional: sign in with the panel's own operator account instead of a Matrix account (needs the token above).
+      # PANEL_OPERATOR_FILE: /operator/panel_operator
       # Optional: voice and video calls (see README, Calls).
       # PANEL_CALLS_ENABLED: "true"
       # PANEL_LIVEKIT_URL: http://livekit:7880
@@ -22,6 +24,7 @@ services:
       - synapse-data:/synapse-data:ro   # read-only: only for the disk-space figures
       # - ./private/panel_admin_token:/private/panel_admin_token:ro   # chmod 600, never commit it
       # - ./private/livekit_secret:/private/livekit_secret:ro           # chmod 600, never commit it
+      # - ./private/operator:/operator   # folder owned by uid 10001: python3 -m panel.opauth admin > private/operator/panel_operator
     ports:
       - "127.0.0.1:8090:8090"
     depends_on: [synapse]

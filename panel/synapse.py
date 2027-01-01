@@ -32,7 +32,7 @@ class Synapse:
         data = json.dumps(body).encode() if body is not None else (b"{}" if method in ("POST", "PUT") else None)
         req = urllib.request.Request(url, data=data, method=method)
         req.add_header("Content-Type", "application/json")
-        req.add_header("User-Agent", "matrix-panel")
+        req.add_header("User-Agent", "matrix-node")
         if self.token:
             req.add_header("Authorization", "Bearer " + self.token)
         try:
@@ -67,7 +67,7 @@ class Synapse:
             "type": "m.login.password",
             "identifier": {"type": "m.id.user", "user": user},
             "password": password,
-            "initial_device_display_name": "matrix-panel",
+            "initial_device_display_name": "matrix-node",
         })
 
     def logout(self):
@@ -80,7 +80,7 @@ class Synapse:
         """How Synapse lets new people register, read from the flows it offers (nothing is created):
         "invite" (a registration token is always needed), "open" (some way in needs no token), "off" or "unknown"."""
         try:
-            Synapse(self.base, None, self.timeout).call("POST", "/_matrix/client/v3/register", {"initial_device_display_name": "matrix-panel check"})
+            Synapse(self.base, None, self.timeout).call("POST", "/_matrix/client/v3/register", {"initial_device_display_name": "matrix-node check"})
             return "open"  # 200 with no auth at all would mean anyone can register
         except SynapseError as e:
             if e.status == 403:

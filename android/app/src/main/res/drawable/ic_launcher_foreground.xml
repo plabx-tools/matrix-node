@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A shield with a check: the admin panel. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M54,30l20,7v15c0,13 -8.5,22.5 -20,26c-11.5,-3.5 -20,-13 -20,-26v-15z" />
+    <path android:fillColor="#00000000" android:strokeColor="#1F4E7A" android:strokeWidth="5"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M45,54l6,6l12,-12" />
+</vector>

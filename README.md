@@ -1,11 +1,12 @@
-# matrix-panel
+# matrix-node
 
 An internal web panel for running a private Matrix (Synapse) server: invites and the sign-up lock, users, rooms,
 reports, announcements, media, user tracking, Matrix spec and Synapse version tracking, and federation. Built for
-the PeerChat servers. **For admins only: never expose it to the internet.**
+the PeerChat servers. **For admins only.** By default it's reached through an SSH tunnel; it can also be opened at
+its own HTTPS name behind Caddy, with a sign-in lockout (see [From the internet](#from-the-internet)).
 
 - One small Python program. **Standard library only**: no packages to install, nothing fetched by the page.
-- Talks to Synapse's Admin API with the signed-in admin's own token. The token stays on the server and never reaches the browser.
+- Talks to Synapse's Admin API with the signed-in admin's own token, or with each server's admin key when the panel's operator signs in. The token stays on the server and never reaches the browser.
 - Keeps its own small SQLite database for what Synapse doesn't: daily snapshots, version history, the federation history, invite notes and the activity log. Never message content or passwords.
 
 ## What it does
@@ -22,10 +23,11 @@ the PeerChat servers. **For admins only: never expose it to the internet.**
 | Calls | Voice and video call setup checks with fix hints, calls happening now (people per call, how long each has run), and the busiest moment of each day. See [Calls](#calls). |
 | User tracking | Daily snapshots charted: people and active day/week/month, new sign-ups, storage, and call peaks. |
 | Specs & versions | Spec versions, room versions and unstable features this server supports; the latest Synapse and Matrix spec from GitHub; Synapse security advisories marked "update needed" when this server is older than the fix; a history of changes. |
-| Federation | Whether it's on, a self-check (HTTPS and certificate, `.well-known`, signing keys, the federation port when on), and every server that connected: software, version, failures, **Retry now**. |
+| Federation | **Choose which servers this one federates with**: turn federation on or off, add a server, allow or block it, remove it. It's an allow-list: every server not on it is refused. On a node, the other groups are one click away and each shows whether it allows this one back. Lists the public rooms people on allowed servers could join. Also whether it's on, a self-check (HTTPS and certificate, `.well-known`, signing keys, the federation port when on), and every server that connected: software, version, failures, **Retry now**. |
 | Activity log | Everything done in the panel, by whom and when. |
+| Add or remove servers | (The operator only.) Add a Matrix server with all its settings, change one added here, remove one, or show a removed one again. See [Adding and removing servers](#adding-and-removing-servers). |
 
-Not yet (phase 2): editing `homeserver.yaml` from the panel (blocking servers, upload limits), refused federation
+Not yet (phase 2): editing the rest of `homeserver.yaml` from the panel (upload limits), refused federation
 attempts from the Synapse log, and two-factor sign-in. Synapse's API doesn't record which invite each person
 used, so the panel works it out: every 30 seconds it notices an invite's use count going up and ties the new
 account to it. With one-person invites that's exact. Accounts made before the panel was watching aren't matched.
@@ -39,6 +41,42 @@ From your computer:
 ssh -L 8090:localhost:8090 you@your-server
 # then open http://localhost:8090 and sign in with a Matrix admin account
 ```
+
+The panel answers only to requests addressed to `localhost`, `127.0.0.1` or `[::1]` (any port), and changes must
+come from that same `http://` page. A request for any other name or address (a VPN or LAN IP, or a website that
+points its own name at 127.0.0.1 to reach your tunnel) gets `421`. With `PANEL_SERVERS_FILE`, where the panel shares
+the host's network, it refuses to start on any `bind` other than loopback.
+
+### From the internet
+
+Set `PANEL_PUBLIC_NAME` (or `"public_name"` in the servers file) to a name of its own, like `panel.example.org`,
+and put a reverse proxy on the same machine in front of it:
+
+```
+panel.example.org {
+	reverse_proxy 127.0.0.1:8090 {
+		header_up X-Forwarded-For {remote_host}
+	}
+}
+```
+
+The panel then also answers at `https://panel.example.org`, but only for requests that come from the proxy's address
+(`PANEL_TRUSTED_PROXIES` / `"trusted_proxies"`, default `127.0.0.1,::1`) with `X-Forwarded-Proto: https` and
+`X-Forwarded-For`. It still listens on localhost only, and the SSH tunnel keeps working. From the internet:
+
+- Changes must come from `https://<public name>`. The session cookie is `Secure`, and pages send HSTS.
+- **Sign-in lockout.** 5 sign-in attempts from one address within 15 minutes lock that address out for 15 minutes
+  (IPv6 counts by /64). A correct password takes its attempt back. 20 wrong passwords for one account within an
+  hour, from any mix of addresses, pause internet sign-in for that account for an hour. **The SSH tunnel skips the
+  account pause**, so someone guessing from many addresses can't lock you out completely. Each wrong password also
+  waits a little longer (1 second per recent failure from that address, up to 5).
+- Lockouts and every internet sign-in (with its address) go in the Activity log.
+- The lockout lives in memory, so restarting the panel clears it.
+
+Two-factor sign-in isn't there yet, so keep a long random operator password while it's public: mx.py makes a
+40-character one, and the panel's Change password page can make one the same way.
+Inside Docker with a published port (not host networking), the proxy shows up as the Docker bridge's gateway
+address: set `PANEL_TRUSTED_PROXIES` to it.
 
 Or directly with Python 3.11+:
 
@@ -55,10 +93,109 @@ PANEL_SERVER_NAME=chat.example.org PANEL_SYNAPSE_URL=http://localhost:8008 pytho
 | `PANEL_MEDIA_PATH`, `PANEL_DATA_PATH` | unset | Folders whose disk space the Overview shows. |
 | `PANEL_ADMIN_TOKEN_FILE` | unset | A file holding an admin access token, so the daily checks and the sign-up lock run while nobody is signed in. Without it they run only during a signed-in session. Keep the file `chmod 600` and out of git. |
 | `PANEL_OUTSIDE_CHECKS` | `true` | Daily checks against GitHub's public release pages (Synapse, the Matrix spec, Synapse advisories). They send nothing about the server. |
-| `PANEL_FEDERATION_ENABLED` | `false` | Match your `homeserver.yaml`. |
+| `PANEL_FEDERATION_ENABLED` | `false` | Match your `homeserver.yaml`. Ignored once `PANEL_FEDERATION_DIR` has an applied change. |
+| `PANEL_FEDERATION_DIR` | unset | Lets the Federation page change federation: a folder with `requests/` (the panel writes) and `applied/` (something run as root applies the change and reports back, like matrix-server's `mx.py federation`). Unset: the page only shows the state. |
 | `PANEL_PUBLIC_HOST` | the server name | The host phones connect to, for the self-check. |
 | `PANEL_SESSION_HOURS` | `8` | The longest a sign-in lasts. It also ends after an hour idle. |
 | `PANEL_CALLS_ENABLED`, `PANEL_LIVEKIT_*`, `PANEL_RTC_JWT_URL` | | For voice and video calls: see [Calls](#calls). |
+| `PANEL_OPERATOR_FILE` | unset | The panel's own operator account (see [Signing in](#signing-in)). Set: only the operator signs in, and `PANEL_ADMIN_TOKEN_FILE` is needed. |
+| `PANEL_PUBLIC_NAME` | unset | The panel's own HTTPS name, behind a proxy on this machine. See [From the internet](#from-the-internet). |
+| `PANEL_TRUSTED_PROXIES` | `127.0.0.1,::1` | The proxy's address as the panel sees it. Only it may use the public name. |
+| `PANEL_SERVERS_STORE` | `panel-servers/` beside `PANEL_DB` | Where servers added or removed in the panel are kept. See [Adding and removing servers](#adding-and-removing-servers). |
+| `PANEL_OPERATORS` | unset | Without an operator file: comma-separated Matrix IDs allowed to sign in. Unset: any server admin. |
+
+### Several servers
+
+One panel can manage several Matrix servers on the same machine. Set `PANEL_SERVERS_FILE` to a JSON file, and the
+`PANEL_*` variables above are ignored:
+
+```json
+{
+  "bind": "127.0.0.1", "port": 8090, "session_hours": 8,
+  "operator_file": "/run/panel-operator/panel_operator",
+  "defaults": {"calls_enabled": true, "livekit_url": "http://127.0.0.1:7880", "livekit_api_key": "panel"},
+  "servers": [
+    {"id": "alpha", "server_name": "alpha.example.org", "synapse_url": "http://127.0.0.1:8101",
+     "db_path": "/data/alpha.db", "admin_token_file": "/run/tokens/alpha"},
+    {"id": "tango", "server_name": "tango.example.org", "synapse_url": "http://127.0.0.1:8102",
+     "db_path": "/data/tango.db", "admin_token_file": "/run/tokens/tango"}
+  ]
+}
+```
+
+Each server entry takes the same settings as the variables, in lower case without `PANEL_` (`synapse_url`,
+`rtc_jwt_url`, `livekit_secret_file`, …). `defaults` applies to every server.
+
+- With `operator_file`, the operator signs in once and manages every server with each server's `admin_token_file`.
+  A server without that file can't be managed. See [Signing in](#signing-in).
+- Without it (the older way), an operator signs in with a Matrix admin account on one server (the "Account on" menu),
+  and only accounts in `operators` can. The panel uses that session on that server and the `admin_token_file` on the
+  others.
+- A menu at the top switches between servers. "All servers" shows users, rooms and health for each one.
+- The API is `/api/s/<id>/…` for each server. Sign-in, `/api/me` and `/api/servers` are shared.
+
+[matrix-server](../matrix-server) generates this file for a node.
+
+### Adding and removing servers
+
+Signed in with the operator account, **Add or remove servers** (in the menu) lists every server the panel manages.
+
+- **Add a server**: a short id, the Matrix server name, the Synapse address as the panel reaches it, and an admin
+  key: paste an admin access token, or give a server admin's username and password and the panel signs in once to
+  make its own key (the password isn't kept). Optional: the public address, disk folders, federation, the daily
+  checks, and the call settings (LiveKit address, key and secret). Before saving, the panel checks that Synapse
+  answers, that the key belongs to an account on that server name, and that the account is a server admin. Tick
+  *Save even if the panel can't check it now* to skip that.
+- **Edit** changes a server added here. Its records stay. Empty key or secret fields keep the saved ones.
+- **Remove** asks twice: an *Are you sure?* pop-up, then a second one where you type the **whole server name**
+  (pasting is off, and the button stays off until it matches exactly). The panel checks the typed name again
+  before it removes anything. Then it deletes everything it keeps about that server: its records database
+  (activity log, daily figures, invite notes) and, for a server added here, its saved keys. **The Matrix server
+  itself is never touched**: no account, room or message changes. The panel's only server can't be removed.
+- Servers from the servers file can't be edited here (change them on the server; on a node, `mx.py`). Removing one
+  hides it from the panel even after `mx.py sync`; it's listed under *Removed from the panel* with **Show again**,
+  which brings it back with empty records.
+- Every add, change and removal goes in each server's Activity log.
+
+The panel keeps this in a folder of its own, `servers_store` in the servers file (or `PANEL_SERVERS_STORE`). The
+default is `panel-servers/` next to the first server's records, which is `/data/panel-servers` on a node:
+
+```
+panel-servers/servers.json        servers added here, and servers-file servers removed here
+panel-servers/keys/<id>.token     each added server's admin key (chmod 600, never sent to the page)
+panel-servers/keys/<id>.livekit   its LiveKit secret, if given
+panel-servers/<id>.db             its records
+```
+
+It must be writable by the panel's user (uid 10001). Only the operator account can add or remove servers. With
+Matrix admin sign-in, the page only explains why.
+
+### Signing in
+
+There are two ways to sign in:
+
+- **The panel's operator account (recommended for several servers).** One username and password that belong to the
+  panel, not to any Matrix server. The file holds one line, `name:<scrypt hash>`; make it with
+  `python3 -m panel.opauth operator > panel_operator` (it asks for the password), keep it `chmod 600`, and point
+  `operator_file` (or `PANEL_OPERATOR_FILE`) at it. The panel reads it at each sign-in, so a new password works
+  without a restart. Activity is logged as the operator's name.
+  The operator can change the password in the panel (**Change password**, under their name): it asks for the current
+  password (wrong ones count in the sign-in lockout), needs 16 or more characters, rewrites the file and signs out
+  every other session. For that the file must be in a folder the panel's user (uid 10001) can write; mount the
+  folder, not the file. Read-only, the page says to change it on the server instead.
+- **A Matrix server admin account.** The panel signs you in through Synapse and acts with your own session.
+
+Either way, the account behind each server's admin key (normally `@admin:<server>`) is protected: the panel won't
+reset its password, ban, mute, remove or un-admin it, or remove its devices, because that would break the key.
+
+## Android app
+
+`android/` is a phone app for the panel. It signs in at the panel's public HTTPS name with the same accounts and
+sign-in lockout, and covers the overview, sign-up and invites (with QR codes), users, reports, rooms,
+announcements, calls, the activity log, and (for the operator) adding and removing servers. See
+[android/README.md](android/README.md). Built APKs are in `release/vX.Y.Z/`.
+
+A feature added to or removed from the panel must be added to or removed from the app too, so the two stay in step.
 
 ## Calls
 
@@ -95,11 +232,14 @@ are re-checked hourly.
 
 ## Security
 
-- Only Synapse **server admins** can sign in. A failed sign-in slows the next attempt.
+- Only the operator (with an operator file) or Synapse **server admins** can sign in. A failed sign-in slows the
+  next attempt from that address, and too many lock it out (see [From the internet](#from-the-internet)). Attempts
+  are counted when they start, so a burst of guesses at once can't get past the limit.
 - The session cookie is `HttpOnly` and `SameSite=Strict`. Every change needs the page's own header and a matching origin.
 - A strict Content-Security-Policy: no inline scripts or styles, nothing loaded from elsewhere, no framing.
-- Dangerous actions ask first. Deactivating, deleting rooms and deleting media make you type to confirm, and everything is logged.
-- You can't ban, mute, remove or remove admin from your own account.
+- Dangerous actions ask first. Deactivating, deleting rooms and deleting media make you type to confirm, removing a server asks twice and needs its whole name typed, and everything is logged.
+- You can't ban, mute, remove, reset the password of or remove admin from your own account, or the account behind a
+  server's admin key.
 - Deleting someone's messages uses Synapse's redaction admin API (Synapse 1.116 or newer). It runs in the background,
   while they're still in their rooms; the account is closed when it finishes, or after 6 hours. Needs
   `PANEL_ADMIN_TOKEN_FILE` (or someone signed in) for the background part.
@@ -113,3 +253,11 @@ python3 -m tests.demo                         # the panel with made-up data at h
 
 The QR code encoder (`panel/qr.py`) follows the structure of Project Nayuki's MIT-licensed qrcodegen, rewritten. It was
 checked by decoding its output with ZXing.
+
+## Deploying to the Matrix node
+
+`release/deploy.sh [--server svr15] [--skip-tests]` runs the tests, backs up `/opt/matrix` on the node to
+`/root/matrix-node-backup-<time>.tgz`, uploads this repo (without `android/`, `release/` and `tests/`) and the node
+files from `../matrix-server` to staging folders, swaps them in, and re-runs `install-node.sh`. It signs in with the
+SSH tools in `$DEPLOY_TOOLS` (default `/work/tools/deploy`) and prints no secrets. The rest of `release/` (APKs and
+checksums) is ignored by git.

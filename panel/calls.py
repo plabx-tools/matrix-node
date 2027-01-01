@@ -9,6 +9,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import ssl
 import time
 import urllib.error
@@ -24,15 +25,15 @@ from .synapse import Synapse, SynapseError
 HOUR_MS = 3600 * 1000
 FOCI_KEY = "org.matrix.msc4143.rtc_foci"
 
-# (unstable feature, name, level when missing, how to fix)
+# (unstable feature, name, level when missing, how to fix, Matrix spec version that made it standard or None)
 SYNAPSE_FEATURES = [
     ("org.matrix.msc4140", "Synapse: delayed events (MSC4140)", "bad",
      "Set max_event_delay_duration: 24h in homeserver.yaml and restart Synapse. Without it, people who drop off "
-     "(phone dies, no signal) stay in the call for everyone else."),
+     "(phone dies, no signal) stay in the call for everyone else.", None),
     ("org.matrix.msc3266", "Synapse: room summary (MSC3266)", "warn",
-     "Add msc3266_enabled: true under experimental_features in homeserver.yaml and restart Synapse."),
+     "Add msc3266_enabled: true under experimental_features in homeserver.yaml and restart Synapse.", (1, 15)),
     ("org.matrix.msc4222", "Synapse: state_after in sync (MSC4222)", "warn",
-     "Add msc4222_enabled: true under experimental_features in homeserver.yaml and restart Synapse."),
+     "Add msc4222_enabled: true under experimental_features in homeserver.yaml and restart Synapse.", (1, 16)),
 ]
 
 
@@ -53,7 +54,7 @@ def make_jwt(api_key: str, secret: str, grants: dict, now: float | None = None, 
     """A LiveKit access token: HS256, signed with the API secret, good for one minute."""
     t = int(now if now is not None else time.time())
     header = {"alg": "HS256", "typ": "JWT"}
-    claims = {"iss": api_key, "sub": "matrix-panel", "nbf": t, "exp": t + ttl, "video": grants}
+    claims = {"iss": api_key, "sub": "matrix-node", "nbf": t, "exp": t + ttl, "video": grants}
     enc = lambda d: _b64url(json.dumps(d, separators=(",", ":")).encode())  # noqa: E731
     signing = enc(header) + "." + enc(claims)
     sig = hmac.new(secret.encode(), signing.encode(), hashlib.sha256).digest()
@@ -70,7 +71,7 @@ def http_url(url: str) -> str:
 
 
 def fetch_status(url: str, timeout: float = 6) -> int:
-    req = urllib.request.Request(url, headers={"User-Agent": "matrix-panel"})
+    req = urllib.request.Request(url, headers={"User-Agent": "matrix-node"})
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context()) as r:
             return r.status
@@ -104,7 +105,7 @@ class LiveKit:
         token = make_jwt(self.api_key, self.secret, grants)
         req = urllib.request.Request(f"{self.base}/twirp/livekit.RoomService/{method}", data=json.dumps(body).encode(), method="POST")
         req.add_header("Content-Type", "application/json")
-        req.add_header("User-Agent", "matrix-panel")
+        req.add_header("User-Agent", "matrix-node")
         req.add_header("Authorization", "Bearer " + token)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout, context=ssl.create_default_context()) as r:
@@ -202,14 +203,18 @@ class CallMonitor:
 
         # c. Synapse features Element Call relies on.
         try:
-            features = (s or Synapse(self.cfg.synapse_url)).get("/_matrix/client/versions").get("unstable_features", {})
-            for key, name, missing, fix in SYNAPSE_FEATURES:
+            v = (s or Synapse(self.cfg.synapse_url)).get("/_matrix/client/versions")
+            features = v.get("unstable_features", {})
+            spec = max((tuple(int(x) for x in re.findall(r"\d+", ver)[:2]) for ver in v.get("versions", []) if re.match(r"v\d+\.\d+", ver)), default=())
+            for key, name, missing, fix, stable in SYNAPSE_FEATURES:
                 if features.get(key):
                     add(key, name, "ok", "Turned on")
+                elif stable and spec >= stable:
+                    add(key, name, "ok", f"Standard since Matrix v{stable[0]}.{stable[1]} (this Synapse supports v{spec[0]}.{spec[1]})")
                 else:
                     add(key, name, missing, "Not turned on", fix)
         except SynapseError as e:
-            for key, name, missing, fix in SYNAPSE_FEATURES:
+            for key, name, missing, fix, stable in SYNAPSE_FEATURES:
                 add(key, name, "bad", f"Couldn't ask Synapse: {e}", "Check that Synapse is running.")
 
         # d. LiveKit itself.

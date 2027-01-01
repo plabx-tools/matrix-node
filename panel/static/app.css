@@ -116,3 +116,10 @@ a.card.stat { color: var(--text); text-decoration: none; }
 a.card.stat:hover { border-color: var(--brand); }
 .legend i.l1 { background: var(--brand); }
 .legend i.l2 { background: var(--warn); }
+/* Which server the pages manage (one panel, several servers) */
+nav .server-pick { width: 100%; margin: .35rem 0 .6rem; padding: .45rem .5rem; font-weight: 600; }
+/* Adding and removing servers */
+.server-form fieldset { border: 1px solid var(--line); border-radius: 10px; padding: .4rem 1rem .9rem; margin: 0 0 1rem; }
+.server-form legend { font-weight: 600; padding: 0 .3rem; }
+.server-form input.wide { width: 100%; }
+.nowrap { white-space: nowrap; }

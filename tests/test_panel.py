@@ -15,11 +15,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from panel import opauth  # noqa: E402
 from panel.calls import make_jwt  # noqa: E402
 from panel.config import Config  # noqa: E402
 from panel.qr import QrCode  # noqa: E402
 from panel.store import Store  # noqa: E402
-from panel.web import Panel, serve  # noqa: E402
+from panel.web import Hub, Panel, serve  # noqa: E402
 from tests.fake_livekit import FakeLiveKit  # noqa: E402
 from tests.fake_synapse import FakeSynapse  # noqa: E402
 
@@ -106,6 +107,37 @@ class PanelTest(unittest.TestCase):
         self.login()
         self.assertEqual(self.c.call("POST", "/api/invites", {"uses": 1}, headers={})[0], 403)
         self.assertEqual(self.c.call("POST", "/api/invites", {"uses": 1}, headers={"X-Panel": "1", "Origin": "http://evil.example"})[0], 403)
+
+    def test_answers_only_to_localhost_names(self):
+        # A public/LAN address, or a website's own name pointed at 127.0.0.1 (DNS rebinding), is refused outright.
+        for host in ("100.92.205.238:8090", "evil.example", "evil.example:8090", "localhost.evil.example",
+                     "127.0.0.1.nip.io:8090"):
+            self.assertEqual(self.c.call("GET", "/api/me", headers={"Host": host})[0], 421, host)
+            self.assertEqual(self.c.call("GET", "/", headers={"Host": host}, raw=True)[0], 421, host)
+        self.assertEqual(self.c.call("POST", "/api/login", {"user": "admin", "password": "correct horse"},
+                                     headers={"X-Panel": "1", "Host": "evil.example"})[0], 421)
+        for host in ("localhost:8090", "127.0.0.1:9999", "[::1]:8090", "LOCALHOST"):
+            self.assertEqual(self.c.call("GET", "/api/me", headers={"Host": host})[0], 200, host)
+
+    def test_origin_must_be_the_local_page(self):
+        self.login()
+        h = lambda origin: {"X-Panel": "1", "Host": "localhost:8090", "Origin": origin}
+        for bad in ("https://localhost:8090", "http://localhost:8091", "null"):
+            self.assertEqual(self.c.call("POST", "/api/invites", {"uses": 1}, headers=h(bad))[0], 403, bad)
+        status, r = self.c.call("POST", "/api/invites", {"uses": 1}, headers=h("http://localhost:8090"))
+        self.assertNotEqual(status, 403, r)   # past the origin check (sign-up is locked in the fake: 409)
+
+    def test_node_refuses_to_listen_beyond_localhost(self):
+        from panel import __main__ as entry
+        f = os.path.join(self.tmp.name, "servers.json")
+        Path(f).write_text(json.dumps({"bind": "0.0.0.0", "servers": [{"id": "a", "server_name": "a.example.org"}]}))
+        os.environ["PANEL_SERVERS_FILE"] = f
+        try:
+            with self.assertRaises(SystemExit) as e:
+                entry.main()
+            self.assertIn("Refusing", str(e.exception))
+        finally:
+            del os.environ["PANEL_SERVERS_FILE"]
 
     def test_cookie_and_headers(self):
         self.c.call("POST", "/api/login", {"user": "admin", "password": "correct horse"})
@@ -331,7 +363,7 @@ class PanelTest(unittest.TestCase):
         _, f = self.c.call("GET", "/api/federation")
         self.assertFalse(f["enabled"])
         names = [c["name"] for c in f["selfcheck"]["results"]]
-        self.assertIn("Server signing keys", names)
+        self.assertNotIn("Server signing keys", names)  # federation is off: a private server doesn't publish them
 
     def test_activity_log(self):
         self.login()
@@ -348,7 +380,7 @@ class PanelTest(unittest.TestCase):
         head, body, sig = token.split(".")
         unb64 = lambda x: base64.urlsafe_b64decode(x + "=" * (-len(x) % 4))  # noqa: E731
         self.assertEqual(json.loads(unb64(head)), {"alg": "HS256", "typ": "JWT"})
-        self.assertEqual(json.loads(unb64(body)), {"iss": "APIkey", "sub": "matrix-panel", "nbf": 1_700_000_000, "exp": 1_700_000_060,
+        self.assertEqual(json.loads(unb64(body)), {"iss": "APIkey", "sub": "matrix-node", "nbf": 1_700_000_000, "exp": 1_700_000_060,
                                                    "video": {"roomList": True, "roomAdmin": True}})
         self.assertEqual(unb64(sig), hmac.new(b"s3cret", f"{head}.{body}".encode(), hashlib.sha256).digest())
         self.assertNotIn("=", token)
@@ -376,7 +408,7 @@ class PanelTest(unittest.TestCase):
         self.assertNotIn(self.lk.secret, text)
         self.assertEqual(self.lk.refused, [])
         self.assertEqual(self.lk.last_claims["iss"], self.lk.api_key)
-        self.assertEqual(self.lk.last_claims["sub"], "matrix-panel")
+        self.assertEqual(self.lk.last_claims["sub"], "matrix-node")
         self.assertEqual(r["peak_today"], {"day": r["peak_today"]["day"], "calls": 2, "participants": 5})
 
     def test_calls_setup_problems(self):
@@ -467,6 +499,14 @@ class PanelTest(unittest.TestCase):
         self.assertTrue(results["Calls: Call address in .well-known"]["ok"])
         self.assertFalse(results["Calls: Synapse: state_after in sync (MSC4222)"]["ok"])
         self.assertEqual(self.panel.store.get("calls_check")["results"][0]["key"], "wellknown")
+        # A newer Synapse drops the unstable flags once the features are standard (room summary v1.15, state_after v1.16).
+        self.fake.rtc_features.pop("org.matrix.msc3266")
+        self.fake.spec_versions.append("v1.16")
+        self.c.call("POST", "/api/checks")
+        _, f = self.c.call("GET", "/api/federation")
+        results = {c["name"]: c for c in f["selfcheck"]["results"]}
+        self.assertTrue(results["Calls: Synapse: state_after in sync (MSC4222)"]["ok"])
+        self.assertTrue(results["Calls: Synapse: room summary (MSC3266)"]["ok"])
 
 
 class QrTest(unittest.TestCase):
@@ -486,3 +526,648 @@ class QrTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HubTest(unittest.TestCase):
+    """One panel managing two Matrix servers on one node."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.fakes = {"alpha": FakeSynapse("alpha.example.org").start(), "tango": FakeSynapse("tango.example.org").start()}
+        # The panel's background admin key for each server (as install.sh makes them).
+        for sid, f in self.fakes.items():
+            f.tokens["bg-" + sid] = f"@admin:{sid}.example.org"
+        self.keys = {"alpha": "bg-alpha", "tango": "bg-tango"}
+        self.start()
+
+    def cfg(self, sid):
+        return Config(synapse_url=self.fakes[sid].url, server_name=f"{sid}.example.org", bind="127.0.0.1", port=0,
+                      db_path=os.path.join(self.tmp.name, f"{sid}.db"), media_path=None, data_path=None,
+                      outside_checks=False, federation_enabled=False, public_host=f"{sid}.example.org", session_hours=8,
+                      id=sid)
+
+    def start(self, operators=("@admin:alpha.example.org",)):
+        self.hub = Hub.build([self.cfg("alpha"), self.cfg("tango")], operators=operators,
+                             token_for=lambda c: self.keys.get(c.id))
+        self.httpd = serve(self.hub)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.c = Client(f"http://127.0.0.1:{self.httpd.server_address[1]}")
+
+    def restart(self, **kw):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.start(**kw)
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        for f in self.fakes.values():
+            f.stop()
+        self.tmp.cleanup()
+
+    def login(self, server="alpha"):
+        status, r = self.c.call("POST", "/api/login", {"user": "admin", "password": "correct horse", "server": server})
+        self.assertEqual(status, 200, r)
+        return r
+
+    def test_federation_allow_list(self):
+        """Federation chosen in the panel: saved per server for root to apply, never written into homeserver.yaml here."""
+        fed = Path(self.tmp.name, "federation")
+        (fed / "requests").mkdir(parents=True)
+        (fed / "applied").mkdir()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.hub = Hub.build([replace(self.cfg(s), federation_dir=str(fed)) for s in ("alpha", "tango")],
+                             operators=("@admin:alpha.example.org",), token_for=lambda c: self.keys.get(c.id))
+        self.httpd = serve(self.hub)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.c = Client(f"http://127.0.0.1:{self.httpd.server_address[1]}")
+        self.login()
+        _, f = self.c.call("GET", "/api/s/alpha/federation")
+        self.assertTrue(f["managed"])
+        self.assertFalse(f["enabled"])
+        self.assertEqual(f["siblings"], [{"name": "tango.example.org", "allows_us": False}])
+        change = lambda sid, **b: self.c.call("POST", f"/api/s/{sid}/federation/change", b)
+        status, f = change("alpha", action="add", name="https://Tango.Example.org/", note="our friends")
+        self.assertEqual(status, 200, f)
+        self.assertEqual([(x["name"], x["enabled"], x["note"]) for x in f["wanted"]["servers"]], [("tango.example.org", True, "our friends")])
+        self.assertEqual(change("alpha", action="add", name="tango.example.org")[0], 409)
+        self.assertEqual(change("alpha", action="add", name="alpha.example.org")[0], 400)
+        self.assertEqual(change("alpha", action="add", name="bad name\nx: y")[0], 400)
+        self.assertEqual(change("alpha", action="block", name="nope.example.org")[0], 404)
+        status, f = change("alpha", action="on")
+        self.assertTrue(f["wanted"]["enabled"] and f["pending"])
+        self.assertFalse(f["enabled"])  # not live until root applies it
+        req = json.loads((fed / "requests" / "alpha.json").read_text())
+        self.assertEqual((req["enabled"], req["requested_by"]), (True, "@admin:alpha.example.org"))
+        self.assertFalse((fed / "requests" / "tango.json").exists())  # each server on its own
+        # Public rooms anyone on an allowed server could join are listed.
+        self.fakes["alpha"].rooms["!everyone:alpha.example.org"].update(join_rules="public", federatable=True)
+        _, f = self.c.call("GET", "/api/s/alpha/federation")
+        self.assertEqual([r["room_id"] for r in f["open_rooms"]], ["!everyone:alpha.example.org"])
+        # Root applies it (mx.py federation writes applied/alpha.json).
+        (fed / "applied" / "alpha.json").write_text(json.dumps({"enabled": True, "allowed": ["tango.example.org"],
+                                                              "request_ts": req["requested_ts"], "error": None}))
+        _, f = self.c.call("GET", "/api/s/alpha/federation")
+        self.assertTrue(f["enabled"])
+        self.assertFalse(f["pending"])
+        _, t = self.c.call("GET", "/api/s/tango/federation")
+        self.assertEqual(t["siblings"], [{"name": "alpha.example.org", "allows_us": True}])
+        self.assertFalse(t["enabled"])
+        status, f = change("alpha", action="block", name="tango.example.org")
+        self.assertEqual([x["enabled"] for x in f["wanted"]["servers"]], [False])
+        status, f = change("alpha", action="remove", name="tango.example.org")
+        self.assertEqual(f["wanted"]["servers"], [])
+        _, act = self.c.call("GET", "/api/s/alpha/activity")
+        self.assertIn("Turned federation on", [x["action"] for x in act["items"]])
+
+    def test_federation_needs_node_support(self):
+        self.login()
+        _, f = self.c.call("GET", "/api/s/alpha/federation")
+        self.assertFalse(f["managed"])
+        self.assertEqual(self.c.call("POST", "/api/s/alpha/federation/change", {"action": "on"})[0], 409)
+
+    def test_lists_servers_and_signs_in_once(self):
+        status, me = self.c.call("GET", "/api/me")
+        self.assertEqual([s["id"] for s in me["servers"]], ["alpha", "tango"])
+        self.assertIsNone(me["user_id"])
+        r = self.login()
+        self.assertEqual((r["user_id"], r["home"]), ("@admin:alpha.example.org", "alpha"))
+        status, me = self.c.call("GET", "/api/me")
+        self.assertEqual(me["home"], "alpha")
+
+    def test_only_operators_sign_in(self):
+        # tango's admin runs their own group (e.g. from the app) but isn't an operator of this panel.
+        status, r = self.c.call("POST", "/api/login", {"user": "admin", "password": "correct horse", "server": "tango"})
+        self.assertEqual(status, 403)
+        self.assertIn("operator", r["error"])
+        status, r = self.c.call("POST", "/api/login", {"user": "admin", "password": "correct horse", "server": "nope"})
+        self.assertEqual(status, 404)
+
+    def test_each_server_separately(self):
+        self.login()
+        _, a = self.c.call("GET", "/api/s/alpha/users")
+        _, t = self.c.call("GET", "/api/s/tango/users")
+        self.assertTrue(a["users"] and all(u["name"].endswith(":alpha.example.org") for u in a["users"]))
+        self.assertTrue(t["users"] and all(u["name"].endswith(":tango.example.org") for u in t["users"]))
+        # Open sign-up and make an invite on tango only.
+        self.assertEqual(self.c.call("POST", "/api/s/tango/signup/lock", {"locked": False})[0], 200)
+        status, inv = self.c.call("POST", "/api/s/tango/invites", {"uses": 1, "days": 3})
+        self.assertEqual(status, 200, inv)
+        self.assertIn("s=tango.example.org", inv["link"])
+        self.assertIn(inv["token"], self.fakes["tango"].reg_tokens)
+        self.assertNotIn(inv["token"], self.fakes["alpha"].reg_tokens)
+        _, sa = self.c.call("GET", "/api/s/alpha/signup")
+        _, st = self.c.call("GET", "/api/s/tango/signup")
+        self.assertTrue(sa["locked"])
+        self.assertFalse(st["locked"])
+        # Each server keeps its own records.
+        _, acta = self.c.call("GET", "/api/s/alpha/activity")
+        _, actt = self.c.call("GET", "/api/s/tango/activity")
+        self.assertFalse(any(i["action"] == "Made an invite" for i in acta["items"]))
+        self.assertTrue(any(i["action"] == "Made an invite" for i in actt["items"]))
+        self.assertEqual(self.c.call("GET", "/api/s/nope/users")[0], 404)
+
+    def test_all_servers_summary(self):
+        self.login()
+        status, r = self.c.call("GET", "/api/servers")
+        self.assertEqual(status, 200)
+        rows = {x["id"]: x for x in r["servers"]}
+        self.assertTrue(rows["alpha"]["ok"] and rows["tango"]["ok"], r)
+        self.assertEqual(rows["tango"]["users"], len([u for u in self.fakes["tango"].users.values() if not u.get("is_guest")]))
+        self.assertTrue(rows["alpha"]["signup_locked"])
+
+    def test_missing_or_broken_admin_key(self):
+        self.keys = {"alpha": "bg-alpha"}  # no key for tango
+        self.restart()
+        self.login()
+        self.assertEqual(self.c.call("GET", "/api/s/alpha/users")[0], 200)
+        status, r = self.c.call("GET", "/api/s/tango/users")
+        self.assertEqual(status, 503)
+        self.assertIn("no admin key for tango.example.org", r["error"])
+        _, s = self.c.call("GET", "/api/servers")
+        self.assertFalse({x["id"]: x for x in s["servers"]}["tango"]["ok"])
+        # A key that stopped working doesn't sign the operator out.
+        self.keys = {"alpha": "bg-alpha", "tango": "revoked"}
+        self.restart()
+        self.login()
+        status, r = self.c.call("GET", "/api/s/tango/users")
+        self.assertEqual(status, 503)
+        self.assertIn("no longer works", r["error"])
+        self.assertEqual(self.c.call("GET", "/api/s/alpha/users")[0], 200)
+
+    def test_other_servers_admin_key_account_is_protected(self):
+        # Signed in on alpha, managing tango with tango's admin key: that key's account can't be broken from here.
+        self.login()
+        tango_admin = "/api/s/tango/users/%40admin%3Atango.example.org"
+        for action in ("reset_password", "lock", "unadmin", "suspend", "deactivate", "delete_device"):
+            status, r = self.c.call("POST", tango_admin + "/action", {"action": action, "confirm": "@admin:tango.example.org"})
+            self.assertEqual(status, 400, action)
+            self.assertIn("admin key", r["error"])
+        self.assertEqual(self.fakes["tango"].passwords["@admin:tango.example.org"], "correct horse")
+        _, u = self.c.call("GET", tango_admin)
+        self.assertTrue(u["panel_account"])
+        # Everyone else still can be.
+        self.assertEqual(self.c.call("POST", "/api/s/tango/users/%40mary%3Atango.example.org/action", {"action": "lock"})[0], 200)
+
+
+class OperatorTest(unittest.TestCase):
+    """The panel's own operator account: one sign-in, no Matrix account, every server through its admin key."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.fakes = {"alpha": FakeSynapse("alpha.example.org").start(), "tango": FakeSynapse("tango.example.org").start()}
+        for sid, f in self.fakes.items():
+            f.tokens["bg-" + sid] = f"@admin:{sid}.example.org"
+        self.op_file = os.path.join(self.tmp.name, "panel_operator")
+        self.set_password("a long operator password")
+        cfgs = [HubTest.cfg(self, "alpha"), HubTest.cfg(self, "tango")]
+        self.hub = Hub.build(cfgs, operators=("@admin:alpha.example.org",), token_for=lambda c: "bg-" + c.id,
+                             operator_file=self.op_file)
+        self.hub.login_delay = 0
+        self.httpd = serve(self.hub)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.c = Client(f"http://127.0.0.1:{self.httpd.server_address[1]}")
+
+    def set_password(self, pw, name="operator"):
+        Path(self.op_file).write_text(f"{name}:{opauth.hash_password(pw, n=2 ** 10)}\n")
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        for f in self.fakes.values():
+            f.stop()
+        self.tmp.cleanup()
+
+    def login(self, pw="a long operator password", user="operator"):
+        return self.c.call("POST", "/api/login", {"user": user, "password": pw})
+
+    def test_hash(self):
+        h = opauth.hash_password("pw one", n=2 ** 10)
+        self.assertTrue(opauth.check_password("pw one", h))
+        self.assertFalse(opauth.check_password("pw two", h))
+        self.assertFalse(opauth.check_password("pw one", "scrypt$bad"))
+        self.assertNotIn("pw one", h)
+
+    def test_one_sign_in_manages_every_server(self):
+        _, me = self.c.call("GET", "/api/me")
+        self.assertEqual(me["sign_in"], "operator")
+        status, r = self.login()
+        self.assertEqual(status, 200, r)
+        self.assertEqual(r["user_id"], "operator")
+        for sid in ("alpha", "tango"):
+            _, users = self.c.call("GET", f"/api/s/{sid}/users")
+            self.assertTrue(users["users"] and all(u["name"].endswith(f":{sid}.example.org") for u in users["users"]))
+            self.assertEqual(self.c.call("POST", f"/api/s/{sid}/signup/lock", {"locked": False})[0], 200)
+            status, inv = self.c.call("POST", f"/api/s/{sid}/invites", {"uses": 1, "days": 3})
+            self.assertEqual(status, 200, inv)
+            self.assertIn(inv["token"], self.fakes[sid].reg_tokens)
+            _, act = self.c.call("GET", f"/api/s/{sid}/activity")
+            self.assertIn(("operator", "Made an invite"), [(i["admin"], i["action"]) for i in act["items"]])
+        _, s = self.c.call("GET", "/api/servers")
+        self.assertTrue(all(x["ok"] for x in s["servers"]), s)
+        # No Matrix sign-in was made, and no admin key reached the browser.
+        self.assertEqual(set(self.fakes["alpha"].tokens), {"bg-alpha"})
+        self.assertNotIn("bg-", self.c.cookie + json.dumps(r))
+
+    def test_matrix_accounts_cant_sign_in(self):
+        for body in ({"user": "admin", "password": "correct horse"}, {"user": "admin", "password": "correct horse", "server": "alpha"}):
+            self.assertEqual(self.c.call("POST", "/api/login", body)[0], 401)
+        self.assertEqual(self.login(pw="wrong")[0], 401)
+        self.assertEqual(self.login(user="someone")[0], 401)
+        self.assertEqual(self.c.call("GET", "/api/s/alpha/users")[0], 401)
+
+    def test_new_password_works_without_restart(self):
+        self.set_password("the second password")
+        self.assertEqual(self.login()[0], 401)
+        self.assertEqual(self.login(pw="the second password")[0], 200)
+        os.remove(self.op_file)
+        self.c.cookie = None
+        self.assertEqual(self.login(pw="the second password")[0], 401)
+
+    def test_admin_key_accounts_protected_everywhere(self):
+        self.login()
+        for sid in ("alpha", "tango"):
+            base = f"/api/s/{sid}/users/%40admin%3A{sid}.example.org"
+            for action in ("reset_password", "lock", "unadmin", "deactivate", "remove"):
+                status, r = self.c.call("POST", base + "/action", {"action": action, "confirm": f"@admin:{sid}.example.org"})
+                self.assertEqual(status, 400, (sid, action, r))
+            _, u = self.c.call("GET", base)
+            self.assertTrue(u["panel_account"])
+            self.assertFalse(u["is_me"])
+
+    def test_logout(self):
+        self.login()
+        self.assertEqual(self.c.call("POST", "/api/logout")[0], 200)
+        self.assertEqual(self.c.call("GET", "/api/s/alpha/users")[0], 401)
+        self.assertIn("bg-alpha", self.fakes["alpha"].tokens)  # the admin keys keep working
+        self.assertIn("Signed out (operator)", [i["action"] for i in self.hub.panels["tango"].store.activity(10, 0)])
+
+
+class PasswordChangeTest(OperatorTest):
+    """The operator changes their own password in the panel."""
+    NEW = "a brand new operator password!"
+
+    def change(self, current="a long operator password", new=NEW, repeat=None):
+        return self.c.call("POST", "/api/password", {"current": current, "new": new, "repeat": new if repeat is None else repeat})
+
+    def test_change_password(self):
+        self.login()
+        other = Client(self.c.base)
+        self.assertEqual(other.call("POST", "/api/login", {"user": "operator", "password": "a long operator password"})[0], 200)
+        status, r = self.change()
+        self.assertEqual(status, 200, r)
+        self.assertEqual(r["signed_out"], 1)
+        self.assertEqual(self.c.call("GET", "/api/s/alpha/users")[0], 200)    # this session stays
+        self.assertEqual(other.call("GET", "/api/s/alpha/users")[0], 401)     # every other one ends
+        self.assertTrue(opauth.verify(self.op_file, "operator", self.NEW))
+        self.assertFalse(opauth.verify(self.op_file, "operator", "a long operator password"))
+        self.assertNotIn(self.NEW, Path(self.op_file).read_text())
+        self.assertEqual(os.stat(self.op_file).st_mode & 0o777, 0o600)
+        self.assertFalse(os.path.exists(self.op_file + ".new"))
+        self.c.cookie = None
+        self.assertEqual(self.login()[0], 401)
+        self.assertEqual(self.login(pw=self.NEW)[0], 200)
+        self.assertIn("Changed the operator password", [i["action"] for i in self.hub.panels["tango"].store.activity(10, 0)])
+
+    def test_refused(self):
+        self.assertEqual(self.change()[0], 401)   # not signed in
+        self.login()
+        for kw, word in (({"current": "wrong password here"}, "current password is wrong"),
+                         ({"new": "short one"}, "16"), ({"repeat": "something else entirely"}, "differ"),
+                         ({"new": "a long operator password"}, "have now"), ({"current": ""}, "current"),
+                         ({"new": "a" * 20}, "repeats")):
+            status, r = self.change(**kw)
+            self.assertIn(status, (400, 403), (kw, r))
+            self.assertIn(word, r["error"], kw)
+        self.assertEqual(self.c.call("GET", "/api/s/alpha/users")[0], 200)    # a wrong current password doesn't sign out
+        self.assertTrue(opauth.verify(self.op_file, "operator", "a long operator password"))
+
+    def test_wrong_current_counts_in_lockout(self):
+        self.login()
+        for _ in range(5):
+            self.assertEqual(self.change(current="not my password")[0], 403)
+        status, r = self.change()
+        self.assertEqual(status, 429, r)
+        self.assertTrue(opauth.verify(self.op_file, "operator", "a long operator password"))
+
+    def test_needs_the_same_origin(self):
+        self.login()
+        status, _ = self.c.call("POST", "/api/password", {"current": "a long operator password", "new": self.NEW,
+                                                          "repeat": self.NEW}, headers={"Origin": "http://evil.example"})
+        self.assertEqual(status, 403)
+        self.assertTrue(opauth.verify(self.op_file, "operator", "a long operator password"))
+
+
+class ManageServersTest(unittest.TestCase):
+    """The operator adds, edits and removes servers on the Servers page. alpha and tango come from the servers file;
+    delta is a third Synapse the operator adds."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        names = {"alpha": "alpha.example.org", "tango": "tango.example.org", "delta": "delta.example.org"}
+        self.fakes = {sid: FakeSynapse(n).start() for sid, n in names.items()}
+        for sid, f in self.fakes.items():
+            f.tokens["bg-" + sid] = f"@admin:{sid}.example.org"
+        self.op_file = os.path.join(self.tmp.name, "panel_operator")
+        Path(self.op_file).write_text(f"operator:{opauth.hash_password('a long operator password', n=2 ** 10)}\n")
+        self.store_dir = os.path.join(self.tmp.name, "panel-servers")
+        self.start()
+
+    def start(self, operator=True):
+        cfgs = [HubTest.cfg(self, "alpha"), HubTest.cfg(self, "tango")]
+        self.hub = Hub.build(cfgs, token_for=lambda c: ("bg-" + c.id) if c.source == "file" else
+                             (Path(c.admin_token_file).read_text().strip() if c.admin_token_file and os.path.exists(c.admin_token_file) else None),
+                             operator_file=self.op_file if operator else None, operators=("@admin:alpha.example.org",),
+                             servers_store=self.store_dir)
+        self.hub.login_delay = 0
+        self.httpd = serve(self.hub)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.c = Client(f"http://127.0.0.1:{self.httpd.server_address[1]}")
+        if operator:
+            self.assertEqual(self.c.call("POST", "/api/login", {"user": "operator", "password": "a long operator password"})[0], 200)
+
+    def restart(self, **kw):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.start(**kw)
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        for f in self.fakes.values():
+            f.stop()
+        self.tmp.cleanup()
+
+    def add_delta(self, **kw):
+        body = {"id": "delta", "server_name": "delta.example.org", "synapse_url": self.fakes["delta"].url,
+                "admin_token": "bg-delta", **kw}
+        return self.c.call("POST", "/api/manage/servers", body)
+
+    def ids(self):
+        return [x["id"] for x in self.c.call("GET", "/api/me")[1]["servers"]]
+
+    def test_add_checks_then_manages_it(self):
+        _, me = self.c.call("GET", "/api/me")
+        self.assertTrue(me["manage"])
+        status, r = self.add_delta()
+        self.assertEqual(status, 200, r)
+        self.assertEqual(r["checked"]["user_id"], "@admin:delta.example.org")
+        self.assertEqual(self.ids(), ["alpha", "tango", "delta"])
+        _, users = self.c.call("GET", "/api/s/delta/users")
+        self.assertTrue(users["users"] and all(u["name"].endswith(":delta.example.org") for u in users["users"]))
+        # The key is kept on the server only: never in the listing, and the file is private.
+        _, lst = self.c.call("GET", "/api/manage/servers")
+        self.assertNotIn("bg-delta", json.dumps(lst))
+        delta = next(x for x in lst["servers"] if x["id"] == "delta")
+        self.assertEqual((delta["source"], delta["has_key"]), ("panel", True))
+        key = os.path.join(self.store_dir, "keys", "delta.token")
+        self.assertEqual(os.stat(key).st_mode & 0o777, 0o600)
+        self.assertIn("Added a server to the panel", [i["action"] for i in self.hub.panels["alpha"].store.activity(10, 0)])
+        # It's still there after a restart.
+        self.restart()
+        self.assertEqual(self.ids(), ["alpha", "tango", "delta"])
+        self.assertEqual(self.c.call("GET", "/api/s/delta/users")[0], 200)
+
+    def test_add_by_signing_in_as_admin(self):
+        status, r = self.add_delta(admin_token="", admin_user="admin", admin_password="correct horse")
+        self.assertEqual(status, 200, r)
+        stored = Path(self.store_dir, "keys", "delta.token").read_text().strip()
+        self.assertIn(stored, self.fakes["delta"].tokens)
+        self.assertNotIn("correct horse", Path(self.store_dir, "servers.json").read_text())
+        status, r = self.add_delta(id="delta2", admin_token="", admin_user="admin", admin_password="wrong")
+        self.assertEqual(status, 400, r)   # never 401: that would sign the page out
+
+    def test_add_refused(self):
+        cases = [({"admin_token": "not-a-key-at-all"}, "doesn't accept"),
+                 ({"admin_token": "foreign-key"}, "not an account on delta"),
+                 ({"server_name": "wrong.example.org"}, "not an account on wrong"),
+                 ({"synapse_url": "http://127.0.0.1:1"}, "Can't reach"),
+                 ({"synapse_url": "file:///etc/passwd"}, "Synapse address"),
+                 ({"id": "Bad Id"}, "short id"), ({"id": "all"}, "used by the panel"), ({"id": "alpha"}, "taken"),
+                 ({"admin_token": ""}, "admin access token"), ({"server_name": "tango.example.org", "admin_token": "bg-tango"}, "already"),
+                 ({"media_path": "relative/path"}, "full paths")]
+        self.fakes["delta"].tokens["user-key"] = "@mary:delta.example.org"
+        self.fakes["delta"].tokens["foreign-key"] = "@admin:alpha.example.org"
+        cases.append(({"admin_token": "user-key"}, "isn't a server admin"))
+        for kw, word in cases:
+            status, r = self.add_delta(**kw)
+            self.assertIn(status, (400, 409), (kw, r))
+            self.assertIn(word, r["error"], kw)
+        self.assertEqual(self.ids(), ["alpha", "tango"])
+        self.assertFalse(os.path.exists(os.path.join(self.store_dir, "keys", "delta.token")))
+
+    def test_save_without_check(self):
+        status, r = self.add_delta(synapse_url="http://127.0.0.1:1", skip_check=True)
+        self.assertEqual(status, 200, r)
+        self.assertIsNone(r["checked"])
+        self.assertIn("delta", self.ids())
+
+    def test_edit(self):
+        self.add_delta()
+        self.hub.panels["delta"].store.log("operator", "Something to keep")
+        body = {"server_name": "delta.example.org", "synapse_url": self.fakes["delta"].url, "public_host": "m.delta.example.org",
+                "calls_enabled": True, "livekit_secret": "a-livekit-secret"}
+        status, r = self.c.call("POST", "/api/manage/servers/delta", body)
+        self.assertEqual(status, 200, r)
+        p = self.hub.panels["delta"]
+        self.assertEqual((p.cfg.public_host, p.cfg.calls_enabled, p.background_token), ("m.delta.example.org", True, "bg-delta"))
+        self.assertEqual(Path(p.cfg.livekit_secret_file).read_text().strip(), "a-livekit-secret")
+        self.assertIn("Something to keep", [i["action"] for i in p.store.activity(10, 0)])   # records kept
+        # A new key that doesn't work is refused, and the old one stays.
+        status, r = self.c.call("POST", "/api/manage/servers/delta", {**body, "admin_token": "wrong-key-123"})
+        self.assertEqual(status, 400, r)
+        self.assertEqual(self.hub.panels["delta"].background_token, "bg-delta")
+        # Servers from the servers file are changed on the server, not here.
+        self.assertEqual(self.c.call("POST", "/api/manage/servers/alpha", body)[0], 400)
+
+    def test_remove_needs_the_whole_name_typed(self):
+        self.add_delta()
+        db = self.hub.panels["delta"].cfg.db_path
+        for confirm in (None, "", "delta", "delta.example", "DELTA.EXAMPLE.ORG", " delta.example.org"):
+            status, r = self.c.call("POST", "/api/manage/servers/delta/remove", {} if confirm is None else {"confirm": confirm})
+            self.assertEqual(status, 400, confirm)
+            self.assertIn("whole server name", r["error"])
+        self.assertIn("delta", self.ids())
+        # Only from the panel's own page.
+        status, _ = self.c.call("POST", "/api/manage/servers/delta/remove", {"confirm": "delta.example.org"},
+                                headers={"X-Panel": "1", "Origin": "http://evil.example"})
+        self.assertEqual(status, 403)
+        self.assertIn("delta", self.ids())
+        status, r = self.c.call("POST", "/api/manage/servers/delta/remove", {"confirm": "delta.example.org"})
+        self.assertEqual(status, 200, r)
+        self.assertEqual(self.ids(), ["alpha", "tango"])
+        self.assertEqual(self.c.call("GET", "/api/s/delta/users")[0], 404)
+        self.assertFalse(os.path.exists(db))
+        self.assertFalse(os.path.exists(os.path.join(self.store_dir, "keys", "delta.token")))
+        self.assertIn("bg-delta", self.fakes["delta"].tokens)   # the Matrix server itself is untouched
+        self.assertIn("Removed a server from the panel", [i["action"] for i in self.hub.panels["alpha"].store.activity(10, 0)])
+        self.restart()
+        self.assertEqual(self.ids(), ["alpha", "tango"])
+
+    def test_remove_and_show_again_a_servers_file_server(self):
+        db = self.hub.panels["tango"].cfg.db_path
+        status, r = self.c.call("POST", "/api/manage/servers/tango/remove", {"confirm": "tango.example.org"})
+        self.assertEqual(status, 200, r)
+        self.assertTrue(r["note"])
+        self.assertEqual(self.ids(), ["alpha"])
+        self.assertFalse(os.path.exists(db))
+        self.restart()
+        self.assertEqual(self.ids(), ["alpha"])   # stays hidden though the servers file still has it
+        _, lst = self.c.call("GET", "/api/manage/servers")
+        self.assertEqual(lst["hidden"], [{"id": "tango", "server_name": "tango.example.org"}])
+        # The last server can't go.
+        status, r = self.c.call("POST", "/api/manage/servers/alpha/remove", {"confirm": "alpha.example.org"})
+        self.assertEqual(status, 400)
+        self.assertIn("only server", r["error"])
+        self.assertEqual(self.c.call("POST", "/api/manage/servers/tango/restore")[0], 200)
+        self.assertEqual(self.ids(), ["alpha", "tango"])
+        self.assertEqual(self.c.call("GET", "/api/s/tango/users")[0], 200)
+
+    def test_only_the_operator(self):
+        self.assertEqual(Client(self.c.base).call("GET", "/api/manage/servers")[0], 401)
+        self.restart(operator=False)   # Matrix admins sign in: no adding or removing
+        self.assertEqual(self.c.call("POST", "/api/login", {"user": "admin", "password": "correct horse", "server": "alpha"})[0], 200)
+        _, me = self.c.call("GET", "/api/me")
+        self.assertFalse(me["manage"])
+        self.assertEqual(self.add_delta()[0], 403)
+        self.assertEqual(self.c.call("POST", "/api/manage/servers/tango/remove", {"confirm": "tango.example.org"})[0], 403)
+        self.assertEqual(self.ids(), ["alpha", "tango"])
+
+
+class MxPasswordTest(unittest.TestCase):
+    """matrix-server/mx.py's random operator password and its hash, which the panel must accept."""
+
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("mx", Path(__file__).resolve().parents[2] / "matrix-server" / "mx.py")
+        if not spec or not os.path.exists(spec.origin):
+            self.skipTest("matrix-server/mx.py isn't beside matrix-node")
+        self.mx = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mx)
+
+    def test_random_password(self):
+        seen = set()
+        for _ in range(200):
+            pw = self.mx.random_password()
+            self.assertGreaterEqual(len(pw), 40)
+            for chars in ("ABCDEFGHJKLMNPQRSTUVWXYZ", "abcdefghijkmnopqrstuvwxyz", "0123456789", "!#$%&*+-=?@^_~"):
+                self.assertTrue(any(c in chars for c in pw), (pw, chars))
+            self.assertFalse(set(pw) & set("'\" \\`:;,./ \t"), pw)
+            self.assertIsNone(opauth.password_problem(pw))
+            seen.add(pw)
+        self.assertEqual(len(seen), 200)
+
+    def test_hash_matches_panel(self):
+        self.assertEqual(self.mx.OPERATOR, "admin")
+        pw = self.mx.random_password()
+        stored = self.mx.hash_password(pw)
+        self.assertTrue(opauth.check_password(pw, stored))
+        self.assertTrue(self.mx.check_password(pw, opauth.hash_password(pw, n=2 ** 10)))
+        self.assertFalse(self.mx.check_password(pw + "x", stored))
+
+
+class PublicTest(unittest.TestCase):
+    """The panel at its public name, behind Caddy on the same machine, with the sign-in lockout."""
+    NAME = "panel.example.org"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.fake = FakeSynapse("alpha.example.org").start()
+        self.fakes = {"alpha": self.fake}
+        self.fake.tokens["bg-alpha"] = "@admin:alpha.example.org"
+        self.op_file = os.path.join(self.tmp.name, "panel_operator")
+        Path(self.op_file).write_text(f"operator:{opauth.hash_password('a long operator password', n=2 ** 10)}\n")
+        self.hub = Hub.build([HubTest.cfg(self, "alpha")], token_for=lambda c: "bg-" + c.id,
+                             operator_file=self.op_file, public_name=self.NAME)
+        self.hub.login_delay = 0
+        self.httpd = serve(self.hub)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.c = Client(f"http://127.0.0.1:{self.httpd.server_address[1]}")
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.fake.stop()
+        self.tmp.cleanup()
+
+    def via_proxy(self, ip="203.0.113.7", **extra):
+        return {"Host": self.NAME, "X-Forwarded-For": ip, "X-Forwarded-Proto": "https", "X-Panel": "1",
+                "Origin": f"https://{self.NAME}", **extra}
+
+    def login(self, pw="a long operator password", ip="203.0.113.7", public=True):
+        h = self.via_proxy(ip) if public else {"X-Panel": "1"}
+        return self.c.call("POST", "/api/login", {"user": "operator", "password": pw}, headers=h)
+
+    def test_public_name_only_through_the_proxy(self):
+        ok = self.via_proxy()
+        self.assertEqual(self.c.call("GET", "/api/me", headers=ok)[0], 200)
+        for missing in ("X-Forwarded-For", "X-Forwarded-Proto"):
+            h = {k: v for k, v in ok.items() if k != missing}
+            self.assertEqual(self.c.call("GET", "/api/me", headers=h)[0], 421, missing)
+        self.assertEqual(self.c.call("GET", "/api/me", headers={**ok, "X-Forwarded-Proto": "http"})[0], 421)
+        for host in ("evil.example", "203.0.113.1", "panel.example.org.evil.example"):
+            self.assertEqual(self.c.call("GET", "/api/me", headers={**ok, "Host": host})[0], 421, host)
+        # A localhost request that went through a proxy isn't from an SSH tunnel.
+        self.assertEqual(self.c.call("GET", "/api/me", headers={"Host": "localhost", "X-Forwarded-For": "1.2.3.4"})[0], 421)
+        self.assertEqual(self.c.call("GET", "/api/me", headers={"Host": "localhost:8090"})[0], 200)
+
+    def test_public_sign_in_cookie_and_origin(self):
+        status, headers, _ = self.c.call("POST", "/api/login", {"user": "operator", "password": "a long operator password"},
+                                         headers=self.via_proxy(), raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn("Secure", headers["Set-Cookie"])
+        self.assertIn("max-age", headers["Strict-Transport-Security"])
+        for bad in ("http://localhost:8090", "http://panel.example.org", "https://evil.example"):
+            self.assertEqual(self.c.call("POST", "/api/s/alpha/signup/lock", {"locked": True},
+                                         headers=self.via_proxy(Origin=bad))[0], 403, bad)
+        self.assertEqual(self.c.call("POST", "/api/s/alpha/signup/lock", {"locked": True}, headers=self.via_proxy())[0], 200)
+        acts = [(i["action"], i["detail"]) for i in self.hub.panels["alpha"].store.activity(20, 0)]
+        self.assertIn(("Signed in from the internet", "203.0.113.7"), acts)
+        # Through the tunnel: no Secure flag needed, no HSTS.
+        status, headers, _ = self.c.call("POST", "/api/login", {"user": "operator", "password": "a long operator password"},
+                                         headers={"X-Panel": "1"}, raw=True)
+        self.assertNotIn("Secure", headers["Set-Cookie"])
+        self.assertIsNone(headers.get("Strict-Transport-Security"))
+
+    def test_address_locked_after_five_tries(self):
+        for _ in range(5):
+            self.assertEqual(self.login(pw="wrong")[0], 401)
+        status, r = self.login()   # even the right password, from that address
+        self.assertEqual(status, 429)
+        self.assertIn("Try again", r["error"])
+        self.assertEqual(self.login(ip="198.51.100.9")[0], 200)   # another address is fine
+        acts = [(i["action"], i["target"]) for i in self.hub.panels["alpha"].store.activity(20, 0)]
+        self.assertIn(("Sign-in locked for an address", "203.0.113.7"), acts)
+
+    def test_right_password_gives_the_try_back(self):
+        for _ in range(3):
+            self.assertEqual(self.login()[0], 200)
+            self.assertEqual(self.login(pw="wrong")[0], 401)
+        self.assertEqual(self.login()[0], 200)   # 3 wrong, 4 right: not locked
+
+    def test_ipv6_counts_by_64(self):
+        for i in range(5):
+            self.assertEqual(self.login(pw="wrong", ip=f"2001:db8:1:2::{i + 1}")[0], 401)
+        self.assertEqual(self.login(ip="2001:db8:1:2:ffff::1")[0], 429)
+        self.assertEqual(self.login(ip="2001:db8:1:3::1")[0], 200)
+
+    def test_many_addresses_pause_internet_sign_in_but_not_the_tunnel(self):
+        for i in range(20):
+            self.assertEqual(self.login(pw="wrong", ip=f"192.0.2.{i + 1}")[0], 401)
+        status, r = self.login(ip="198.51.100.9")
+        self.assertEqual(status, 429)
+        self.assertIn("SSH tunnel", r["error"])
+        self.assertEqual(self.login(public=False)[0], 200)
+        self.assertIn("Internet sign-in paused", [i["action"] for i in self.hub.panels["alpha"].store.activity(50, 0)])
+
+    def test_guard_expires(self):
+        from panel.guard import LoginGuard, Locked
+        t = [1000.0]
+        g = LoginGuard(clock=lambda: t[0])
+        for _ in range(5):
+            g.done(g.begin("192.0.2.1", "op", True), "op", True, ok=False)
+        with self.assertRaises(Locked):
+            g.begin("192.0.2.1", "op", True)
+        t[0] += 15 * 60 + 1
+        g.begin("192.0.2.1", "op", True)   # free again
