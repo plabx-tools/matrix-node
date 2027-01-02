@@ -22,7 +22,7 @@ WS_URL_RE = re.compile(r"^(https?|wss?)://[A-Za-z0-9.\-\[\]:]+(/[A-Za-z0-9._~\-/
 TOKEN_RE = re.compile(r"^[\x21-\x7e]{8,1024}$")   # printable, no spaces
 MAX_ADDED = 50
 # Names the page uses for its own addresses (#/all, #/servers), so no server may have them as its id.
-RESERVED_IDS = ("all", "servers", "new", "manage")
+RESERVED_IDS = ("all", "servers", "new", "connect", "manage")
 # The settings the Servers page may set. Paths the panel writes (db_path, federation_dir) and key files are its own.
 FIELDS = ("server_name", "synapse_url", "public_host", "media_path", "data_path", "outside_checks", "federation_enabled",
           "calls_enabled", "livekit_url", "livekit_api_key", "rtc_jwt_url")
@@ -51,9 +51,9 @@ def clean_entry(body: dict) -> dict:
         raise FormError("Type the Matrix server name, like chat.example.org (the part after the : in user IDs).")
     e["server_name"] = name
     url = text("synapse_url").rstrip("/")
-    if not URL_RE.match(url):
+    if url and not URL_RE.match(url):
         raise FormError("The Synapse address must look like http://127.0.0.1:8008 or https://matrix.example.org.")
-    e["synapse_url"] = url
+    e["synapse_url"] = url or None   # None: the panel finds it from the server name before saving (discover.py)
     host = text("public_host").lower()
     if host and not DOMAIN_RE.match(host):
         raise FormError("The public address must be a host name, like chat.example.org.")

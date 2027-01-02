@@ -218,7 +218,7 @@ fun ServerFormScreen(state: AppState, x: JSONObject?, onDone: () -> Unit) {
         Section("Server") {
             if (!editing) input(FieldSpec("id", "Short id", "Lower-case letters, digits and dashes. Used in the panel's addresses; it can't be changed later.", "delta"))
             input(FieldSpec("server_name", "Matrix server name", "The part after the : in user IDs (@mary:chat.example.org).", "chat.example.org"))
-            input(FieldSpec("synapse_url", "Synapse address, as the panel reaches it", "On the same machine, its local port. Elsewhere, its https:// address.", "http://127.0.0.1:8008"))
+            input(FieldSpec("synapse_url", "Synapse address (optional)", "Empty: the panel finds it from the server name. Only needed if that doesn't work.", "http://127.0.0.1:8008"))
             input(FieldSpec("public_host", "Public address phones use (optional)", "For invite links and the self-check. Empty: the server name."))
         }
         Section("Admin key") {

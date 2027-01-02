@@ -1,0 +1,13 @@
+#!/bin/sh
+# matrix-login        show where the panel opens, and its username and password
+# matrix-login new    make a new random password first (if it's lost); the old one stops working at once
+# Installed in /usr/local/bin by install-node.sh, so it works from any folder on the node. Asks for sudo if needed.
+set -e
+case "$#:${1:-}" in
+  0:|1:new) ;;
+  *) echo "usage: matrix-login [new]" >&2; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+cd /opt/matrix
+if [ "${1:-}" = new ]; then python3 mx.py operator new >/dev/null; fi
+exec python3 mx.py operator password

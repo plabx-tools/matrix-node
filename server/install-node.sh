@@ -53,9 +53,11 @@ ufw status | head -1
 step "Node keys"
 chmod 700 /opt/matrix
 python3 mx.py node-secrets
+install -m 755 matrix-login /usr/local/bin/matrix-login   # shows the panel's sign-in, from any folder
 
 # ---- 5. Caddy (with no groups yet it serves only calls, and the panel if it has a public name) ----
-GROUPS=$(python3 mx.py list)
+# Not "GROUPS": bash keeps that name for itself (the user's group ids) and ignores what's assigned to it.
+SERVERS=$(python3 mx.py list)
 python3 mx.py sync
 step "Caddy"
 docker compose pull -q
@@ -73,11 +75,11 @@ echo "LiveKit started"
 
 # ---- 7. the panel (it needs at least one group to manage) ----
 step "matrix-node"
-if [ -n "$GROUPS" ]; then
+if [ -n "$SERVERS" ]; then
   docker compose up -d --build --force-recreate matrix-node
 else
   docker compose build -q matrix-node
-  echo "Panel built. It starts with the first group: ./new-group.sh NAME DOMAIN"
+  echo "Panel built. It starts with the first Matrix server."
 fi
 
 # ---- 8. LiveKit reads its TURN certificate only when it starts: every 6 hours, restart it if Caddy renewed it
@@ -139,17 +141,41 @@ Unit=matrix-certs.service
 [Install]
 WantedBy=paths.target
 UNIT
+# ---- 11. a new Matrix server asked for on the panel's "Add a server" page: root makes it (new-group.sh) ----
+cat > /etc/systemd/system/matrix-create.service <<'UNIT'
+[Unit]
+Description=Make the Matrix servers asked for in matrix-node
+After=docker.service network-online.target
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/matrix
+ExecStart=/usr/bin/python3 /opt/matrix/mx.py create-requests
+UNIT
+cat > /etc/systemd/system/matrix-create.path <<'UNIT'
+[Unit]
+Description=Watch for new Matrix servers asked for in matrix-node
+[Path]
+PathChanged=/opt/matrix/create/requests
+Unit=matrix-create.service
+[Install]
+WantedBy=paths.target
+UNIT
 systemctl daemon-reload
 systemctl enable livekit-cert-reload.timer >/dev/null
 systemctl restart livekit-cert-reload.timer
 systemctl enable --now matrix-federation.path >/dev/null
+systemctl enable --now matrix-create.path >/dev/null
 python3 mx.py federation   # anything saved while the watcher was off
 systemctl enable --now matrix-certs.path >/dev/null
 python3 mx.py certs >/dev/null || true   # the Certificates page's first report
 
 step "Done"
-[ -n "$GROUPS" ] || echo "The node is ready for its first Matrix server:  cd /opt/matrix && ./new-group.sh NAME DOMAIN"
-python3 mx.py operator password   # the panel's sign-in: username admin and its random password
+if [ "${MX_INSTALLER:-}" != 1 ]; then   # the release installer says this itself, at its own end
+  [ -n "$SERVERS" ] || echo "The node is ready for its first Matrix server:  cd /opt/matrix && ./new-group.sh NAME DOMAIN"
+  # The panel's sign-in: username admin and its random password. Not an error if it was changed in the panel since.
+  matrix-login || true
+  echo "Show this again any time with: matrix-login"
+fi
 docker compose ps --format 'table {{.Service}}\t{{.Status}}'
 step "What's reachable from outside this machine"
 python3 mx.py exposure || echo "Fix the PROBLEM line(s) above before using the node."

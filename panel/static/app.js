@@ -141,6 +141,10 @@ const PAGES = [
   ["tracking", "User tracking"], ["versions", "Specs & versions"], ["federation", "Federation"], ["activity", "Activity log"],
 ];
 
+const SHARED_PAGES = ["all", "servers", "certs", "password"];
+let navScroll = 0;   // the menu is rebuilt on every page: keep its place
+let focusPicker = false;   // ... and the keyboard focus, after choosing a server
+
 function route() {
   let parts = location.hash.replace(/^#\/?/, "").split("?")[0].split("/").filter((x, i) => x || i === 0);
   if (parts[0] === "all") return { page: "all", arg: null };
@@ -173,25 +177,38 @@ function render() {
   if (!state.me) { app.append(loginView()); return; }
   const { page, arg } = route();
   state.server = serverName(state.cur);
+  const shared = SHARED_PAGES.includes(page);   // about the panel or every server, not one of them
   const many = state.servers.length > 1;
   const main = h("main", {}, h("p", { class: "loading" }, "Loading…"));
+  const item = (href, label, on) => h("a", { href, class: on ? "on" : null, "aria-current": on ? "page" : null }, label);
+  const section = (title, ...kids) => h("div", { class: "section", role: "group", "aria-label": title }, h("div", { class: "head", "aria-hidden": "true" }, title), kids.flat());
+  // The top bar says what the pages are about: one server, or all of them. Choosing another server keeps the same page.
+  const samePage = PAGES.some((p) => p && p[0] === page) ? page : page === "user" ? "users" : "overview";
   const picker = many ? h("select", {
-    class: "server-pick", "aria-label": "Server to manage",
-    onchange: (e) => { state.cur = e.target.value; location.hash = link(["all", "user", "servers", "certs"].includes(page) ? "overview" : page); },
-  }, state.servers.map((x) => h("option", { value: x.id, selected: x.id === state.cur && !["all", "servers", "certs"].includes(page) }, x.server_name))) : null;
-  if (picker && ["all", "servers", "certs"].includes(page)) picker.prepend(h("option", { value: "", selected: true, disabled: true }, "Choose a server…"));
-  const nav = h("nav", { "aria-label": "Sections" },
-    h("div", { class: "brand" }, "Matrix panel", many ? null : h("small", {}, state.server)),
-    many ? h("a", { href: "#/all", class: page === "all" ? "on" : "" }, "All servers") : null,
-    state.manage ? h("a", { href: "#/servers", class: page === "servers" ? "on" : "" }, "Add or remove servers") : null,
-    h("a", { href: "#/certs", class: page === "certs" ? "on" : "" }, "Certificates"),
-    picker,
-    PAGES.map((p) => p ? h("a", { href: link(p[0]), class: !["all", "servers", "certs"].includes(page) && (p[0] === page || (page === "user" && p[0] === "users")) ? "on" : "" }, p[1]) : h("div", { class: "sep" })),
-    h("div", { class: "sep" }),
-    h("div", { class: "me" }, state.me),
-    state.signIn === "operator" ? h("a", { href: link("password"), class: page === "password" ? "on" : "" }, "Change password") : null,
-    h("a", { href: "#", onclick: async (e) => { e.preventDefault(); try { await api("POST", "/api/logout"); } catch (_) { } state.me = null; render(); } }, "Sign out"));
-  app.append(h("div", { class: "layout" }, nav, main));
+    id: "server-pick",
+    onchange: (e) => { focusPicker = true; location.hash = e.target.value ? `#/${encodeURIComponent(e.target.value)}/${samePage}` : "#/all"; },
+  }, h("option", { value: "", selected: shared }, "All servers"),
+    state.servers.map((x) => h("option", { value: x.id, selected: !shared && x.id === state.cur }, x.server_name))) : null;
+  const menu = h("button", { class: "menu", "aria-expanded": "false", "aria-controls": "menu", onclick: () => menu.setAttribute("aria-expanded", String(nav.classList.toggle("show"))) }, "Menu");
+  const top = h("header", { class: "topbar" },
+    h("div", { class: "brand" }, "Matrix panel"),
+    h("div", { class: "scope" }, many ? [h("label", { for: "server-pick" }, "Server"), picker] : [h("span", { class: "muted" }, "Server"), h("b", {}, state.server)]),
+    menu);
+  const nav = h("nav", { id: "menu", "aria-label": "Menu" },
+    section("All servers",
+      many ? item("#/all", "Summary", page === "all") : null,
+      state.manage ? item("#/servers", "Add or remove servers", page === "servers") : null,
+      item("#/certs", "Certificates", page === "certs")),
+    shared && many ? null : section(state.server, PAGES.map((p) => p ? item(link(p[0]), p[1], !shared && p[0] === (page === "user" ? "users" : page)) : h("div", { class: "sep" }))),
+    section("Your account",
+      h("div", { class: "me" }, "Signed in as " + state.me),
+      state.signIn === "operator" ? item(link("password"), "Change password", page === "password") : null,
+      h("a", { href: "#", onclick: async (e) => { e.preventDefault(); try { await api("POST", "/api/logout"); } catch (_) { } state.me = null; render(); } }, "Sign out")));
+  app.append(top, h("div", { class: "layout" }, nav, main));
+  nav.scrollTop = navScroll;
+  nav.addEventListener("scroll", () => { navScroll = nav.scrollTop; });
+  if (focusPicker && picker) picker.focus();
+  focusPicker = false;
   const view = VIEWS[page] || VIEWS.overview;
   Promise.resolve(view(arg)).then((el) => main.replaceChildren(el)).catch((e) => main.replaceChildren(h("div", { class: "notice bad" }, e.message)));
 }
@@ -281,7 +298,7 @@ VIEWS.all = async () => {
   const ruleText = { invite: "Invite only", open: "Open to anyone!", off: "Sign-up off", unknown: "?" };
   return h("div", {},
     h("h1", {}, "All servers"),
-    h("p", { class: "muted" }, "Every Matrix server on this node. Pick one to manage it; each keeps its own users, invites and records."),
+    h("p", { class: "muted" }, "Every Matrix server in this panel. Pick one to manage it; each keeps its own users, invites and records."),
     h("table", {},
       h("thead", {}, h("tr", {}, ["Server", "People", "Rooms", "Sign-up", "Valid invites", "Synapse", "Health"].map((x) => h("th", {}, x)))),
       h("tbody", {}, r.servers.map((x) => h("tr", { class: "click", onclick: () => { state.cur = x.id; location.hash = link("overview"); } },
@@ -882,13 +899,14 @@ async function removeServer(x) {
 
 VIEWS.servers = async (arg) => {
   const r = await api("GET", "/api/manage/servers");
-  if (arg) return serverForm(r, arg === "new" ? null : r.servers.find((x) => x.id === arg));
+  if (arg === "new" && r.create) return createServer(r.create);
+  if (arg) return serverForm(r, arg === "new" || arg === "connect" ? null : r.servers.find((x) => x.id === arg));
   const where = (x) => x.source === "panel" ? tag("added here") : tag("servers file", "warn");
   return h("div", {},
     h("div", { class: "row" }, h("h1", { class: "title" }, "Add or remove servers"),
       r.can_manage ? h("button", { class: "primary", onclick: () => { location.hash = "#/servers/new"; } }, "Add a server") : null),
     r.can_manage ? null : h("div", { class: "notice warn" }, r.why_not),
-    h("p", { class: "muted" }, "The Matrix servers this panel manages. Adding one needs its Synapse address and an admin key for it; the panel checks both before saving. Removing one deletes what the panel keeps about it, never the Matrix server itself."),
+    h("p", { class: "muted" }, "The Matrix servers this panel manages. Removing one deletes what the panel keeps about it, never the Matrix server itself."),
     table(["Server", "Id", "Synapse address", "Settings from", "Admin key", ""], r.servers.map((x) => h("tr", {},
       h("td", {}, h("b", {}, x.server_name), x.public_host !== x.server_name ? h("div", { class: "muted small" }, "phones use " + x.public_host) : null),
       h("td", { class: "mono" }, x.id),
@@ -908,6 +926,81 @@ VIEWS.servers = async (arg) => {
     r.folder ? h("p", { class: "muted small" }, "Servers added here are kept in ", h("span", { class: "mono" }, r.folder), ".") : null);
 };
 
+// A new Matrix server on the panel's own machine. Only its name is asked: the machine makes the rest, keys included.
+function createServer(c) {
+  const body = h("div", {});
+  const root = h("div", {}, h("h1", {}, "Add a server"), body);
+  const send = async (what, btn, err) => {
+    btn.disabled = true; err.replaceChildren();
+    try { show((await api("POST", "/api/manage/create", what)).job); }
+    catch (e) { err.replaceChildren(h("div", { class: "notice bad", role: "alert" }, e.message)); btn.disabled = false; }
+  };
+  const form = () => {
+    let ip = false;
+    const name = h("input", { id: "new-name", class: "wide", placeholder: "For example: friends.example.org", required: true, autocomplete: "off", autocapitalize: "off", spellcheck: "false", "aria-describedby": "new-name-help" });
+    const domain = h("div", { class: "field" }, h("label", { for: "new-name" }, "Domain name"),
+      h("p", { class: "help", id: "new-name-help" }, "First add a DNS A record for it that points to ", c.public_ip ? h("b", { class: "mono" }, c.public_ip) : "this machine", ". On Cloudflare, choose DNS only."), name);
+    const noDomain = h("p", { class: "help", hidden: true }, "People sign in to ", h("b", { class: "mono" }, c.ip_name || ""), " in their Matrix app.");
+    const pick = (v) => { ip = v; domain.hidden = v; noDomain.hidden = !v; name.required = !v; };
+    const way = (label, v) => h("label", { class: "choice" }, h("input", { type: "radio", name: "address", checked: v === ip, onchange: () => pick(v) }), " " + label);
+    const err = h("div", {});
+    const btn = h("button", { class: "primary", type: "submit" }, "Create server");
+    body.replaceChildren(
+      h("p", { class: "muted" }, "Makes a new Matrix server on this machine. The panel can manage it right away, with no other username, password or key."),
+      h("form", { class: "server-form", onsubmit: (e) => { e.preventDefault(); send(ip ? { ip: true } : { server_name: name.value.trim() }, btn, err); } },
+        h("fieldset", {}, h("legend", {}, "Server name"),
+          h("p", { class: "help intro" }, "It's part of every user ID, like @mary:friends.example.org, and can't be changed later."),
+          c.ip_name ? h("div", { class: "choices", role: "radiogroup", "aria-label": "Server name" }, way("Use a domain", false), way("No domain", true)) : null,
+          domain, noDomain),
+        h("p", { class: "help" }, "This takes a minute or two. Calls in progress on your other servers are cut off while the shared services restart."),
+        err,
+        h("div", { class: "dialog-buttons" }, h("button", { type: "button", onclick: () => { location.hash = "#/servers"; } }, "Cancel"), btn)),
+      h("p", { class: "muted" }, "Is the server already running on another machine? ", h("a", { href: "#/servers/connect" }, "Connect it instead"), "."));
+  };
+  const clear = async () => { try { await api("POST", "/api/manage/create", { clear: true }); form(); } catch (e) { toast(e.message, true); } };
+  const show = (job) => {
+    if (job.state === "failed") {
+      const err = h("div", {});
+      const again = h("button", { class: "primary", onclick: () => send({ server_name: job.server_name }, again, err) }, "Try again");
+      body.replaceChildren(h("div", { class: "server-form" },
+        h("div", { class: "notice bad", role: "alert" }, h("b", {}, `${job.server_name} isn't ready. `), job.error || "Setting it up stopped."),
+        job.log.length ? h("pre", { class: "job-log" }, job.log.join("\n")) : null, err,
+        h("div", { class: "dialog-buttons" }, h("button", { onclick: clear }, "Use another name"), again)));
+      return;
+    }
+    if (job.state === "done") {
+      const open = h("button", { class: "primary", onclick: async () => {
+        open.disabled = true;
+        try { await api("POST", "/api/manage/create", { clear: true }); } catch (_) { /* only tidying up */ }
+        state.cur = job.id; location.hash = link("signup");
+      } }, "Invite people");
+      body.replaceChildren(h("div", { class: "server-form" },
+        h("div", { class: "notice ok", role: "status" }, h("b", {}, `${job.server_name} is ready. `), "Its certificate can take another minute."),
+        h("div", { class: "dialog-buttons" }, h("button", { onclick: () => { location.hash = "#/servers"; } }, "All servers"), open)));
+      api("GET", "/api/me").then((me) => { state.servers = me.servers || state.servers; }).catch(() => {});
+      return;
+    }
+    const step = h("p", { class: "muted", role: "status" }, "");
+    const say = (j) => { const t = (j.step || "Starting") + "…"; if (step.textContent !== t) step.textContent = t; };
+    say(job);
+    body.replaceChildren(h("div", { class: "server-form" }, h("h2", {}, `Setting up ${job.server_name}`), h("progress", { "aria-label": "Setting up" }), step,
+      h("p", { class: "muted small" }, "You can leave this page. Setting up carries on.")));
+    const look = async () => {
+      if (!root.isConnected) return;
+      let j;
+      try { j = (await api("GET", "/api/manage/create")).job; } catch (_) { /* the web server restarts on the way: ask again */ }
+      if (!root.isConnected) return;
+      if (j === null) return form();   // cleared in another tab
+      if (j && (j.state === "done" || j.state === "failed")) return show(j);
+      if (j) say(j);
+      setTimeout(look, 2000);
+    };
+    setTimeout(look, 2000);
+  };
+  if (c.job && c.job.state !== "done") show(c.job); else form();
+  return root;
+}
+
 function serverForm(r, x) {
   if (!r.can_manage) return h("div", { class: "notice warn" }, r.why_not);
   if (x === undefined) return h("div", { class: "notice bad" }, "No such server.");
@@ -915,49 +1008,71 @@ function serverForm(r, x) {
   if (editing && x.source !== "panel") return h("div", { class: "notice warn" }, "This server's settings come from the servers file on the server. Change them there (on a node: mx.py).");
   const v = x || { outside_checks: true };
   let n = 0;
+  // One setting: its name, what it's for, then the field. opts.example shows as "For example: ..." inside the field.
   const input = (key, label, opts = {}) => {
     const id = "sf-" + (++n);
-    const el = h("input", { id, name: key, value: opts.secret ? "" : (v[key] ?? ""), type: opts.secret ? "password" : "text", placeholder: opts.placeholder || "",
+    const el = h("input", { id, name: key, value: opts.secret ? "" : (v[key] ?? ""), type: opts.secret ? "password" : "text",
+      placeholder: opts.example ? "For example: " + opts.example : opts.placeholder || "", "aria-describedby": opts.help ? id + "-help" : null,
       autocomplete: opts.secret ? "new-password" : "off", autocapitalize: "off", spellcheck: "false", required: opts.required || null, class: "wide" });
-    return { key, el, nodes: [h("label", { for: id }, label), el, opts.help ? h("div", { class: "muted small" }, opts.help) : null] };
+    return { key, el, nodes: [h("div", { class: "field" }, h("label", { for: id }, label), opts.help ? h("p", { class: "help", id: id + "-help" }, opts.help) : null, el)] };
   };
   const check = (key, label, help) => {
     const id = "sf-" + (++n);
-    const el = h("input", { id, type: "checkbox", checked: !!v[key] });
-    return { key, el, check: true, nodes: [h("label", { for: id, class: "check" }, el, " " + label), help ? h("div", { class: "muted small" }, help) : null] };
+    const el = h("input", { id, type: "checkbox", checked: !!v[key], "aria-describedby": help ? id + "-help" : null });
+    return { key, el, check: true, nodes: [h("div", { class: "field" }, h("label", { for: id, class: "check" }, el, " " + label), help ? h("p", { class: "help", id: id + "-help" }, help) : null)] };
   };
   const f = {
-    id: editing ? null : input("id", "Short id", { required: true, placeholder: "delta", help: "Lower-case letters, digits and dashes. Used in the panel's addresses; it can't be changed later." }),
-    server_name: input("server_name", "Matrix server name", { required: true, placeholder: "chat.example.org", help: "The part after the : in user IDs (@mary:chat.example.org)." }),
-    synapse_url: input("synapse_url", "Synapse address, as this panel reaches it", { required: true, placeholder: "http://127.0.0.1:8008", help: "On the same machine, its local port. Elsewhere, its https:// address." }),
-    public_host: input("public_host", "Public address phones use (optional)", { placeholder: "the server name", help: "For invite links and the self-check. Empty: the server name." }),
-    admin_token: input("admin_token", "Admin access token", { secret: true, help: editing ? "Leave empty to keep the saved key." : "An access token of a server admin account (on a node: mx.py token NAME saves one in private/panel_admin_token). Saved on the server (chmod 600), never shown again." }),
-    admin_user: input("admin_user", "…or a server admin's username", { placeholder: "admin" }),
-    admin_password: input("admin_password", "and password", { secret: true, help: "The panel signs in once to make its own key. The password isn't saved." }),
-    media_path: input("media_path", "Media folder (optional)", { placeholder: "/var/lib/synapse/media_store", help: "For the disk-space figures, as the panel sees it." }),
-    data_path: input("data_path", "Data folder (optional)", { placeholder: "/var/lib/synapse" }),
-    outside_checks: check("outside_checks", "Daily checks for Synapse updates and advisories", "Reads GitHub's public release pages; sends nothing about the server."),
-    federation_enabled: check("federation_enabled", "Federation is on in its homeserver.yaml"),
-    calls_enabled: check("calls_enabled", "Voice and video calls (show call warnings and counts on the Overview)"),
-    livekit_url: input("livekit_url", "LiveKit address (optional)", { placeholder: "http://127.0.0.1:7880" }),
-    livekit_api_key: input("livekit_api_key", "LiveKit API key (optional)"),
-    livekit_secret: input("livekit_secret", "LiveKit API secret (optional)", { secret: true, help: editing && x.has_livekit_secret ? "One is saved. Leave empty to keep it." : "Saved on the server (chmod 600), used only to sign call tokens." }),
+    server_name: input("server_name", "Matrix server name", { required: true, example: "chat.example.org", help: "The part after the : in user IDs, like @mary:chat.example.org." }),
+    id: editing ? null : input("id", "Short name", { required: true, example: "friends", help: "A short name for the panel's own use: lower-case letters, digits and dashes. It can't be changed later." }),
+    synapse_url: input("synapse_url", "Synapse address", { placeholder: "Found automatically", help: "The panel finds this from the server name. Only fill it in if that doesn't work, for example http://127.0.0.1:8008 for a server on this machine." }),
+    admin_token: input("admin_token", "Access token", { secret: true, help: "From a server admin account. It's kept on this server and never shown again." }),
+    admin_user: input("admin_user", "Admin username", { example: "admin" }),
+    admin_password: input("admin_password", "Admin password", { secret: true, help: "Used once, to make the panel its own key. The password isn't saved." }),
+    public_host: input("public_host", "Public address for phones", { placeholder: "Same as the server name", help: "Only if phones connect to a different address. Used in invite links." }),
+    media_path: input("media_path", "Media folder", { example: "/var/lib/synapse/media_store", help: "Shows its disk space on the Overview. Use the path as the panel sees it." }),
+    data_path: input("data_path", "Data folder", { example: "/var/lib/synapse", help: "Shows its disk space on the Overview." }),
+    outside_checks: check("outside_checks", "Check daily for Synapse updates and security advisories", "Reads GitHub's public pages. Sends nothing about the server."),
+    federation_enabled: check("federation_enabled", "Federation is on in this server's homeserver.yaml"),
+    calls_enabled: check("calls_enabled", "This server has voice and video calls", "Shows calls and call warnings on the Overview."),
+    livekit_url: input("livekit_url", "LiveKit address", { example: "http://127.0.0.1:7880" }),
+    livekit_api_key: input("livekit_api_key", "LiveKit API key"),
+    livekit_secret: input("livekit_secret", "LiveKit API secret", { secret: true, help: editing && x.has_livekit_secret ? "One is saved. Leave this empty to keep it." : "Kept on this server and never shown again." }),
     clear_livekit_secret: editing && x.has_livekit_secret ? check("clear_livekit_secret", "Delete the saved LiveKit secret") : null,
-    rtc_jwt_url: input("rtc_jwt_url", "Call sign-in service address (optional)", { placeholder: "from .well-known", help: "lk-jwt-service. Empty: found from the server's .well-known." }),
-    skip_check: check("skip_check", "Save even if the panel can't check it now", "Normally the panel checks the address and key first and refuses to save if they don't work."),
+    rtc_jwt_url: input("rtc_jwt_url", "Call sign-in service address", { placeholder: "Found automatically", help: "The address of lk-jwt-service, if the panel can't find it from the server's .well-known." }),
+    skip_check: check("skip_check", "Save without checking", "Normally the panel tests the address and admin key first, and only saves if they work."),
   };
+  // The admin key: one way at a time. Only the chosen way's fields are shown, needed and sent.
+  const ways = [editing ? ["keep", "Keep the saved key", []] : null, ["login", "Sign in as an admin", ["admin_user", "admin_password"]],
+    ["token", "Paste an access token", ["admin_token"]]].filter(Boolean);
+  let way = ways[0][0];
+  const wayFields = {};
+  const pickWay = (w) => {
+    way = w;
+    for (const [name, , keys] of ways) {
+      wayFields[name].hidden = name !== w;
+      for (const k of keys) { f[k].el.required = name === w; f[k].el.disabled = name !== w; }
+    }
+  };
+  const keyChoice = [h("div", { class: "choices", role: "radiogroup", "aria-label": "How to give the admin key" }, ways.map(([name, label]) => h("label", { class: "choice" },
+    h("input", { type: "radio", name: "admin_way", value: name, checked: name === way, onchange: () => pickWay(name) }), " " + label))),
+    ways.map(([name, , keys]) => wayFields[name] = h("div", {}, keys.flatMap((k) => f[k].nodes)))].flat();
+  pickWay(way);
   const err = h("div", {});
   const btn = h("button", { class: "primary", type: "submit" }, editing ? "Save changes" : "Check and add");
-  const group = (title, ...keys) => h("fieldset", {}, h("legend", {}, title), keys.flatMap((k) => f[k] ? f[k].nodes : []));
+  const nodes = (keys) => keys.flatMap((k) => f[k] ? f[k].nodes : []);
+  const group = (title, intro, ...kids) => h("fieldset", {}, h("legend", {}, title), intro ? h("p", { class: "help intro" }, intro) : null, kids.flat());
+  const more = (title, hint, ...keys) => h("details", {}, h("summary", {}, title, h("span", {}, hint)), nodes(keys));
+  const addressBox = more("Synapse address", "Found automatically", "synapse_url");
   return h("div", {},
-    h("h1", {}, editing ? `Edit ${x.server_name}` : "Add a server"),
-    editing ? h("p", { class: "muted" }, "Id ", h("span", { class: "mono" }, x.id), ". Its records (activity log, figures, invite notes) stay as they are.") : null,
+    h("h1", {}, editing ? `Edit ${x.server_name}` : r.create ? "Connect a server from another machine" : "Add a server"),
+    editing ? h("p", { class: "muted" }, "Id ", h("span", { class: "mono" }, x.id), ". Its records (activity log, figures, invite notes) stay as they are.")
+      : h("p", { class: "muted" }, "Connect a Matrix server that's already running, so you can manage it here. It needs an admin sign-in once, to show that the server is yours."),
     h("form", {
-      class: "box server-form",
+      class: "server-form",
       onsubmit: async (e) => {
         e.preventDefault(); err.replaceChildren(); btn.disabled = true;
         const body = {};
-        for (const it of Object.values(f)) if (it) body[it.key] = it.check ? it.el.checked : it.el.value.trim();
+        for (const it of Object.values(f)) if (it) body[it.key] = it.check ? it.el.checked : it.el.disabled ? "" : it.el.value.trim();
         try {
           const res = await api("POST", editing ? `/api/manage/servers/${encodeURIComponent(x.id)}` : "/api/manage/servers", body);
           f.admin_token.el.value = f.admin_password.el.value = f.livekit_secret.el.value = "";
@@ -966,15 +1081,19 @@ function serverForm(r, x) {
           if (!editing) state.cur = res.id;
           location.hash = "#/servers";
           render();
-        } catch (ex) { err.replaceChildren(h("div", { class: "notice bad" }, ex.message)); btn.disabled = false; err.scrollIntoView({ block: "nearest" }); }
+        } catch (ex) { err.replaceChildren(h("div", { class: "notice bad" }, ex.message)); btn.disabled = false; if (ex.message.includes("Synapse address")) addressBox.open = true; err.scrollIntoView({ block: "nearest" }); }
       },
-    }, err,
-      group("Server", "id", "server_name", "synapse_url", "public_host"),
-      group("Admin key", "admin_token", "admin_user", "admin_password"),
-      group("Disk space", "media_path", "data_path"),
-      group("Checks and federation", "outside_checks", "federation_enabled"),
-      group("Calls", "calls_enabled", "livekit_url", "livekit_api_key", "livekit_secret", "clear_livekit_secret", "rtc_jwt_url"),
-      f.skip_check.nodes,
+    },
+      group("Server", null, nodes(["server_name", "id"])),
+      group("Admin key", "The panel manages the server with the key of one of its admin accounts.", keyChoice),
+      group("Optional settings", "You can skip these and change them later.",
+        addressBox,
+        more("Public address", "If phones use another address", "public_host"),
+        more("Calls", "LiveKit, for live call numbers", "calls_enabled", "livekit_url", "livekit_api_key", "livekit_secret", "clear_livekit_secret", "rtc_jwt_url"),
+        more("Disk space", "Folders to watch", "media_path", "data_path"),
+        more("Updates and federation", "Daily checks", "outside_checks", "federation_enabled"),
+        more("If the server is offline now", "Save without checking", "skip_check")),
+      err,
       h("div", { class: "dialog-buttons" }, h("button", { type: "button", onclick: () => { location.hash = "#/servers"; } }, "Cancel"), btn)));
 }
 

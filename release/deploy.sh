@@ -2,12 +2,13 @@
 # release/deploy.sh [--server svr15] [--skip-tests] [--version X.Y.Z] [-- INSTALLER OPTIONS]
 #
 # Deploys matrix-node to a Matrix node over SSH: the same installer as a release (release/build.sh), uploaded and run
-# as root. On a new machine that sets the node up to the point of adding Matrix servers; on a node that's already
+# as root. On a new machine that sets the node up with its first Matrix server; on a node that's already
 # set up it upgrades it (backup in /root, keys and data kept).
 #
 #   release/deploy.sh                                   this working tree, to svr15
 #   release/deploy.sh --version 1.0.0                   the released release/v1.0.0/matrix-node-v1.0.0.sh
-#   release/deploy.sh --server svr30 -- --rtc-host rtc.example.org      a new node (it needs a calls name)
+#   release/deploy.sh --server svr30                     a new node, on its IP address (no domain)
+#   release/deploy.sh --server svr30 -- --server-name chat.example.org --panel-host panel.example.org
 #
 #  1. runs the panel's tests (skip with --skip-tests; not run with --version)
 #  2. builds the installer from this working tree (or takes the released one)
@@ -75,7 +76,7 @@ if ls /opt/matrix-groups/*/.env >/dev/null 2>&1; then
   echo "panel didn't answer on 127.0.0.1:8090"; cd /opt/matrix && docker compose logs --tail 30 matrix-node; exit 1
 fi
 echo "No Matrix servers yet. Add one on the node:  cd /opt/matrix && ./new-group.sh NAME DOMAIN"
-echo "The panel's operator password: run  python3 /opt/matrix/mx.py operator password  on the node."
 EOF
 python3 "$TOOLS/ssh-run.py" --server "$SERVER" --script "$TMP/run.sh"
 step "Deployed to $SERVER"
+echo "The panel's address, username and password: SSH in to $SERVER and run  sudo matrix-login"

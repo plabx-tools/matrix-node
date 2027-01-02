@@ -4,8 +4,9 @@
   mx.py node-secrets              make the node's LiveKit keys and the panel's operator account (kept if they exist)
   mx.py operator [new|set]        the panel's operator account (username admin): make it if missing with a random
                                   40-character password, make a new random one, or type your own
-  mx.py operator password         show the operator's username and password (the one mx.py made). Changed in the
-                                  panel since: says so, as the server no longer knows it
+  mx.py operator password         show where the panel opens and the operator's username and password (the one mx.py
+                                  made). Changed in the panel since: says so, as the server no longer knows it.
+                                  Short form, from any folder: matrix-login (matrix-login new: a new password)
   mx.py new-group NAME DOMAIN     make /opt/matrix-groups/NAME: settings, passwords, ports (kept if they exist)
   mx.py token NAME                sign in as the group's admin and save the panel's admin key for it
   mx.py panel-host [NAME|off]     open the panel at https://NAME through Caddy (sign-in lockout on), or back to
@@ -397,15 +398,21 @@ def operator(how: str = ""):
         os.replace(tmp, OP_PW)
     write_hash(OPERATOR, hash_password(pw))
     print(f"Panel operator ready: username {OPERATOR}, "
-          + ("password the one you typed" if how == "set" else "see the password with: mx.py operator password"))
+          + ("password the one you typed" if how == "set" else "see the password with: matrix-login"))
 
 
 def operator_password():
-    """Prints the operator's username and password, if the server still knows it."""
+    """Prints where the panel opens and the operator's username and password, if the server still knows it.
+    release/deploy.sh drops the line starting "Password:", so keep the password on that line only."""
     operator_dir()
     line = read_operator()
     if not line:
         die("no operator account yet. Make one with: mx.py operator")
+    ph = panel_host()
+    print(f"Panel:    https://{ph}" if ph else
+          f"Panel:    http://localhost:8090 after, on your computer: ssh -L 8090:localhost:8090 root@{node_ip() or '<this server>'}")
+    if not groups():
+        print("          (it starts with the first Matrix server: cd /opt/matrix && ./new-group.sh NAME DOMAIN)")
     try:
         pw = OP_PW.read_text().strip()
     except FileNotFoundError:
@@ -417,7 +424,7 @@ def operator_password():
     if pw:
         OP_PW.unlink()   # out of date: the password was changed in the panel
     die(f"Username: {line[0]}. The password isn't kept on the server: it was changed in the panel or typed with "
-        "mx.py operator set. If it's lost, mx.py operator new makes a new random one (signs in at once, no restart).")
+        "mx.py operator set. If it's lost, make a new random one with: matrix-login new   (works at once, no restart)")
 
 
 def new_group(name: str, domain: str):
@@ -1489,7 +1496,7 @@ def main():
         operator(a[1] if a[1:] else "")
         if not a[1:]:
             line = read_operator()
-            print(f"Panel operator: username {line[0] if line else OPERATOR}. Password: mx.py operator password")
+            print(f"Panel operator: username {line[0] if line else OPERATOR}. Password: matrix-login")
     elif len(a) == 3 and a[0] == "new-group":
         new_group(a[1], a[2])
     elif len(a) == 2 and a[0] == "token":

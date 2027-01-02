@@ -46,6 +46,10 @@ services:
       # by matrix-certs.path) restarts Caddy and reports what Caddy's log says in status/.
       - ./certs/requests:/run/certs/requests
       - ./certs/status:/run/certs/status:ro
+      # New Matrix servers ("Add a server"): the panel asks in requests/, and root (mx.py create-requests, started by
+      # matrix-create.path) runs new-group.sh and reports each step in status/.
+      - ./create/requests:/run/create/requests
+      - ./create/status:/run/create/status:ro
 
 volumes:
   caddy-data:

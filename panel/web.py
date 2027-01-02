@@ -12,11 +12,11 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import certs, opauth
+from . import certs, create, discover, opauth
 from .guard import Locked, LoginGuard
 from .calls import CallMonitor
 from .checks import DAY_MS, Checks, ms, version_tuple
-from .config import Config, make_config
+from .config import Config, load_servers, make_config
 from .federation import MAX_SERVERS, NOTE_LEN, FederationFiles, allowed_list, clean_name
 from .qr import qr_svg
 from .serverstore import (FIELDS, ID_RE, MAX_ADDED, RESERVED_IDS, FormError, ServerStore, StoreError, clean_entry,
@@ -705,6 +705,9 @@ class Hub:
         self.guard = LoginGuard()
         # The node's public address, calls name and certs folder (the servers file's "node"); see certs.py.
         self.node: dict = {}
+        self.servers_file: str | None = None   # re-read when it changes, for servers made while the panel runs
+        self._file_seen: tuple | None = None
+        self._stopping = threading.Event()
         self._certs: dict | None = None
         self._certs_lock = threading.Lock()
         self.cert_probe, self.cert_dns = certs.probe, certs.dns_check   # replaced in tests
@@ -975,6 +978,7 @@ class Hub:
         panels = list(self.panels.values())
         removed = self.server_store.read()["removed"] if self.server_store else []
         return {"can_manage": self.manage_problem(sess) is None, "why_not": self.manage_problem(sess),
+                "create": self.create_info(sess),   # set: this panel can make new servers on its own machine
                 "folder": str(self.server_store.dir) if self.server_store else None,
                 "servers": [self._describe(p, len(panels) > 1) for p in panels],
                 "hidden": [{"id": c.id, "server_name": c.server_name} for sid, c in self.file_cfgs.items()
@@ -1003,6 +1007,17 @@ class Hub:
                 raise ApiError(400, f"{who} isn't a server admin on {server_name}, so the panel can't manage it with this key.")
             raise ApiError(400, f"Synapse at {url} answered: {e}")
         return {"user_id": who, "synapse": version}
+
+    def _fill_address(self, entry: dict, sid: str):
+        """Finds the Synapse address when the form left it out. Before any key or password is sent anywhere."""
+        if entry["synapse_url"]:
+            return
+        if any(p.cfg.server_name == entry["server_name"] for k, p in self.panels.items() if k != sid):
+            raise ApiError(409, f"{entry['server_name']} is already in the panel.")
+        try:
+            entry["synapse_url"] = discover.find(entry["server_name"])
+        except discover.NotFound as e:
+            raise ApiError(400, str(e))
 
     def _key_from_form(self, body: dict, url: str) -> str | None:
         """An admin key from the form: pasted, or made by signing in as a server admin (the password isn't kept)."""
@@ -1042,6 +1057,7 @@ class Hub:
         try:
             entry = clean_entry(body)
             secret = clean_secret(body.get("livekit_secret"), "LiveKit secret")
+            self._fill_address(entry, sid)
             token = self._key_from_form(body, entry["synapse_url"])
         except FormError as e:
             raise ApiError(400, str(e))
@@ -1075,6 +1091,119 @@ class Hub:
                          f"id {sid}, Synapse {entry['synapse_url']}" + ("" if check else "; not checked"))
         return {"id": sid, "server_name": entry["server_name"], "checked": check}
 
+    # ---- making a new server on this node (create.py) ----
+
+    def create_info(self, sess: dict) -> dict | None:
+        if self.manage_problem(sess) or not create.writable(self.node.get("create_dir")):
+            return None
+        return {"public_ip": self.node.get("public_ip"), "ip_name": self.node.get("ip_name"), "job": self.create_job()}
+
+    def create_job(self) -> dict | None:
+        job = create.job(self.node.get("create_dir"))
+        if job and job["state"] == "done":
+            self.refresh_file()
+            p = self.panels.get(job["id"])
+            if not p or p.cfg.server_name != job["server_name"]:
+                job.update(state="working", step="Opening it in the panel")
+        return job
+
+    def _need_create(self, sess: dict) -> str:
+        self._need_manage(sess)
+        folder = self.node.get("create_dir")
+        if not create.writable(folder):
+            raise ApiError(503, "This panel can't make servers on its machine. Run mx.py sync and install-node.sh there.")
+        return folder
+
+    def create_server(self, sess: dict, body: dict) -> dict:
+        """Asks root for a new Matrix server on this node: {"server_name": a domain} or {"ip": true}."""
+        folder = self._need_create(sess)
+        with self.manage_lock:
+            job = create.job(folder)
+            if job and job["state"] in ("waiting", "working"):
+                raise ApiError(409, f"{job['server_name']} is still being set up. Wait until it's done.")
+            again = job if job and job["state"] == "failed" else None
+            if body.get("ip"):
+                name = self.node.get("ip_name")
+                if not name:
+                    raise ApiError(400, "This machine has no IP address free for another server. Use a domain.")
+            elif again and body.get("server_name") == again["server_name"]:
+                name = again["server_name"]   # also an IP name
+            else:
+                name = create.clean_domain(body.get("server_name"))
+                if not name:
+                    raise ApiError(400, "Type a domain name, like chat.example.org.")
+            if again and again["server_name"] == name:
+                sid = again["id"]             # the same one again: new-group.sh picks up where it stopped
+            else:
+                if any(c.server_name == name for c in self.file_cfgs.values()) and not any(
+                        p.cfg.server_name == name for p in self.panels.values()):
+                    raise ApiError(409, f"{name} is already on this machine, but was removed from the panel. "
+                                        "Use Show again on the servers page.")
+                if name in (self.node.get("taken") or []) or name == self.public_name or any(
+                        p.cfg.server_name == name for p in self.panels.values()):
+                    raise ApiError(409, f"{name} is already in use here. Use another name.")
+                if len(self.node.get("groups") or []) >= (self.node.get("max_groups") or 20):
+                    raise ApiError(400, f"This machine holds at most {self.node.get('max_groups') or 20} servers.")
+                sid = create.pick_id(name, set(self.panels) | set(self.file_cfgs) | set(self.node.get("groups") or [])
+                                     | set(RESERVED_IDS) | create.known_ids(folder))
+            try:
+                create.write_request(folder, sid, name, sess["user_id"])
+            except OSError:
+                raise ApiError(503, "The panel can't write its create/requests folder. Run mx.py sync on the server.")
+        self._log_manage(sess, "Asked for a new server", name, f"id {sid}, on this machine")
+        return {"job": self.create_job()}
+
+    def clear_create(self, sess: dict) -> dict:
+        folder = self._need_create(sess)
+        with self.manage_lock:
+            job = create.job(folder)
+            if job and job["state"] in ("waiting", "working"):
+                raise ApiError(409, "It's still being set up.")
+            create.clear(folder)
+        return {"ok": True}
+
+    def refresh_file(self):
+        """Picks up servers mx.py sync added to the servers file, without a restart (nobody is signed out).
+        Only additions; anything else in the file counts from the next start."""
+        if not self.servers_file:
+            return
+        try:
+            st = os.stat(self.servers_file)
+            seen = (st.st_mtime_ns, st.st_size)
+            if seen == self._file_seen:
+                return
+            hc = load_servers(self.servers_file)
+        except (OSError, ValueError, SystemExit):
+            return   # being written right now, or broken: look again next time
+        with self.manage_lock:
+            removed = self.server_store.read()["removed"] if self.server_store else []
+            new = {}
+            for c in hc.servers:
+                if c.id in self.file_cfgs:
+                    continue
+                if c.id in self.panels:
+                    print(f"Warning: {c.server_name} in the servers file has the id {c.id}, which a server added in "
+                          "the panel uses.", flush=True)
+                    continue
+                self.file_cfgs[c.id] = c
+                if c.id not in removed:
+                    new[c.id] = self._new_panel(c)
+            self.node = hc.node or {}
+            if new:
+                self._swap({**self.panels, **new})
+                if self.started:
+                    for p in new.values():
+                        p.checks.start()
+                print("Now also managing " + ", ".join(p.cfg.server_name for p in new.values()), flush=True)
+            self._file_seen = seen
+
+    def _watch_file(self):
+        while not self._stopping.wait(5):
+            try:
+                self.refresh_file()
+            except Exception as e:
+                print(f"Couldn't re-read {self.servers_file}: {e}", flush=True)
+
     def edit_server(self, sess: dict, sid: str, body: dict) -> dict:
         self._need_manage(sess)
         st = self.server_store
@@ -1087,6 +1216,7 @@ class Hub:
         try:
             entry = clean_entry(body)
             secret = clean_secret(body.get("livekit_secret"), "LiveKit secret")
+            self._fill_address(entry, sid)
             token = self._key_from_form(body, entry["synapse_url"])
         except FormError as e:
             raise ApiError(400, str(e))
@@ -1194,6 +1324,12 @@ class Hub:
                 return self.manage_list(sess)
             if method == "POST":
                 return self.add_server(sess, body)
+        if path == "/api/manage/create":
+            if method == "GET":
+                self._need_create(sess)
+                return {"job": self.create_job()}
+            if method == "POST":
+                return self.clear_create(sess) if body.get("clear") else self.create_server(sess, body)
         m = re.match(r"^/api/manage/servers/([a-z0-9-]+)(/remove|/restore)?$", path)
         if m and method == "POST":
             sid, what = m.group(1), m.group(2)
@@ -1206,10 +1342,13 @@ class Hub:
 
     def start(self):
         self.started = True
+        if self.servers_file:
+            threading.Thread(target=self._watch_file, daemon=True).start()
         for p in self.panels.values():
             p.checks.start()
 
     def stop(self):
+        self._stopping.set()
         for p in self.panels.values():
             p.checks.stop()
 

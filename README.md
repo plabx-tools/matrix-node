@@ -144,12 +144,20 @@ Each server entry takes the same settings as the variables, in lower case withou
 
 Signed in with the operator account, **Add or remove servers** (in the menu) lists every server the panel manages.
 
-- **Add a server**: a short id, the Matrix server name, the Synapse address as the panel reaches it, and an admin
-  key: paste an admin access token, or give a server admin's username and password and the panel signs in once to
-  make its own key (the password isn't kept). Optional: the public address, disk folders, federation, the daily
+- **Add a server** on a node makes a new Matrix server on the same machine. Type its domain (pointed at the machine
+  first), or choose *No domain* to use the machine's IP address. No Matrix username, password or key is needed: root on
+  the machine (`matrix-create.path`, `mx.py create-requests`) runs `new-group.sh`, which makes the server's admin
+  account and gives the panel its key. The page shows each step; if one fails it says why, and *Try again* picks up
+  where it stopped. Only the operator can do this. Servers made over SSH with `new-group.sh` show up by themselves.
+- **Connect a server from another machine** (on a panel that isn't on a node, this is *Add a server*) takes a short
+  id, the Matrix server name, and an admin key. The panel finds the Synapse address itself: a Synapse on port 8008 of
+  this machine that says it is that server, else the address in the server's `.well-known`, else the server name over
+  HTTPS, and only where the admin API answers. Nothing secret is sent while it looks. Type the address only if it can't
+  be found. For the admin key, paste an admin access token, or give a server admin's username and password and the panel signs in once to
+  make its own key (the password isn't kept). Optional: the Synapse address, the public address, disk folders, federation, the daily
   checks, and the call settings (LiveKit address, key and secret). Before saving, the panel checks that Synapse
   answers, that the key belongs to an account on that server name, and that the account is a server admin. Tick
-  *Save even if the panel can't check it now* to skip that.
+  *Save without checking* (under Optional settings) to skip that.
 - **Edit** changes a server added here. Its records stay. Empty key or secret fields keep the saved ones.
 - **Remove** asks twice: an *Are you sure?* pop-up, then a second one where you type the **whole server name**
   (pasting is off, and the button stays off until it matches exactly). The panel checks the typed name again
@@ -285,29 +293,32 @@ checked by decoding its output with ZXing.
 
 A release is one file, `release/vX.Y.Z/matrix-node-vX.Y.Z.sh`, next to the Android app
 (`matrix-panel-vX.Y.Z.apk`) and their `SHA256SUMS`. It holds the panel and the node scripts (`server/`), and sets up
-any Ubuntu 24.04+ machine to the point of adding Matrix servers:
+any Ubuntu 24.04+ machine with its first Matrix server running:
 
 ```sh
-sudo bash matrix-node-v1.0.0.sh --panel-host panel.example.org    # the panel at https://panel.example.org (443)
-sudo bash matrix-node-v1.0.0.sh                                   # no domains: the panel at https://<IP>:8443
+sudo bash matrix-node-vX.Y.Z.sh      # no domains: the first server at https://<IP>, the panel at https://<IP>:8443
+sudo bash matrix-node-vX.Y.Z.sh --server-name chat.example.org --panel-host panel.example.org --rtc-host rtc.example.org
 ```
 
 | Option | |
 |---|---|
 | `--panel-host NAME` | The panel, and the phone app's connection, at `https://NAME` on port 443, with the sign-in lockout. Left out: `https://<IP>:8443`. `off`: SSH tunnel only. |
 | `--rtc-host NAME` | Where calls go for every Matrix server on the node. Left out: the machine's IP address. |
+| `--server-name NAME` | The first Matrix server's name, a domain pointing here. It's part of every user ID and **can't be changed later**. Left out: the machine's IP address, so nothing needs DNS. `none`: no first server. Refused on a node that already has other servers. |
 | `--ip IP` | The machine's public IPv4 address, if it can't be detected. |
 
 DNS names must point at the machine without a proxy (on Cloudflare: "DNS only"). Settings are kept after the first
 run. The installer puts in Docker and the firewall, writes `/opt/matrix`, makes the node's keys and the panel's
-operator account (`admin`; it prints the password), starts Caddy and LiveKit and builds the panel. Then:
+operator account (`admin`), starts Caddy and LiveKit, makes the first Matrix server (short name `main`), starts the
+panel and prints its address, username and password (`sudo matrix-login` shows them again). On a node with no server
+yet, running it again makes one. Add more servers with:
 
 ```sh
 cd /opt/matrix && ./new-group.sh alpha alpha.example.org     # or: ./new-group.sh main ip   (named by the IP address)
 ```
 
-That makes the Matrix server and starts the panel, which needs at least one server to manage. Add more the same way,
-then let them federate in the panel's Federation page (or `mx.py connect NAME SERVER`), also with servers on other
+The panel needs at least one server to manage, so after `--server-name none` the first `new-group.sh` also starts it.
+Servers can federate: allow them in the panel's Federation page (or `mx.py connect NAME SERVER`), also with servers on other
 nodes. On a node that's already set up, the installer upgrades it instead: it backs up `/opt/matrix`'s files to
 `/root/matrix-node-backup-<time>.tgz` and keeps every key, account and server.
 

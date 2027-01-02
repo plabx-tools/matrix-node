@@ -946,6 +946,80 @@ class ManageServersTest(unittest.TestCase):
     def ids(self):
         return [x["id"] for x in self.c.call("GET", "/api/me")[1]["servers"]]
 
+    def node(self):
+        """A node around the panel: its servers file, create folder and root's mx.py with a stand-in new-group.sh."""
+        import importlib.util
+        from unittest import mock
+        node, grps = Path(self.tmp.name, "node"), Path(self.tmp.name, "groups")
+        for d in ("create/requests", "create/status", "create/logs"):
+            (node / d).mkdir(parents=True)
+        grps.mkdir()
+        f = node / "panel-servers.json"
+        entry = lambda sid: {"id": sid, "server_name": f"{sid}.example.org", "synapse_url": self.fakes[sid].url,
+                             "db_path": os.path.join(self.tmp.name, sid + "-n.db")}
+        conf = lambda *sids: json.dumps({"node": {"create_dir": str(node / "create"), "public_ip": "203.0.113.5",
+            "ip_name": "203.0.113.5", "groups": list(sids), "taken": [s + ".example.org" for s in sids] + ["rtc.example.org"]},
+            "servers": [entry(s) for s in sids]})
+        f.write_text(conf("alpha", "tango"))
+        (node / "after.json").write_text(conf("alpha", "tango", "delta"))
+        script = node / "new-group.sh"
+        script.write_text(f'#!/bin/sh\necho "==> Group $1 ($2)"\n[ -e {node}/broken ] && {{ echo "disk full"; exit 1; }}\ncat {node}/after.json > {f}\n')
+        script.chmod(0o755)
+        self.hub.servers_file, self.hub.node = str(f), json.loads(f.read_text())["node"]
+        with mock.patch.dict(os.environ, {"MX_NODE_DIR": str(node), "MX_GROUPS_DIR": str(grps)}):
+            spec = importlib.util.spec_from_file_location("mx_test", Path(__file__).parent.parent / "server/mx.py")
+            mx = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mx)
+        mx.create_dirs, mx.dns_problem = (lambda: None), (lambda d: None)
+        return node, mx
+
+    def test_create_on_this_machine_without_any_key(self):
+        self.assertIsNone(self.c.call("GET", "/api/manage/servers")[1]["create"])   # not on a node
+        self.assertEqual(self.c.call("POST", "/api/manage/create", {"server_name": "delta.example.org"})[0], 503)
+        node, mx = self.node()
+        self.assertEqual(self.c.call("GET", "/api/manage/servers")[1]["create"]["public_ip"], "203.0.113.5")
+        for bad, code in (("not a name", 400), ("", 400), ("1.2.3.4", 400), ("../x", 400), ("rtc.example.org", 409), ("alpha.example.org", 409)):
+            self.assertEqual(self.c.call("POST", "/api/manage/create", {"server_name": bad})[0], code, bad)
+        self.assertEqual(list((node / "create/requests").iterdir()), [])
+        # Asked, and root fails first: the page gets the reason and its last lines.
+        (node / "broken").touch()
+        status, r = self.c.call("POST", "/api/manage/create", {"server_name": "https://Delta.example.org/"})
+        self.assertEqual((status, r["job"]["id"], r["job"]["server_name"], r["job"]["state"]), (200, "delta", "delta.example.org", "waiting"))
+        self.assertEqual(self.c.call("POST", "/api/manage/create", {"server_name": "other.example.org"})[0], 409)
+        mx.create_requests()
+        job = self.c.call("GET", "/api/manage/create")[1]["job"]
+        self.assertEqual((job["state"], job["log"][-1]), ("failed", "disk full"))
+        # Try again keeps the id, and the new server shows up by itself: same session, no restart, no key typed.
+        (node / "broken").unlink()
+        self.assertEqual(self.c.call("POST", "/api/manage/create", {"server_name": "delta.example.org"})[1]["job"]["id"], "delta")
+        mx.create_requests()
+        self.assertEqual(self.c.call("GET", "/api/manage/create")[1]["job"]["state"], "done")
+        self.assertEqual(self.ids(), ["alpha", "tango", "delta"])
+        self.assertEqual(self.c.call("GET", "/api/s/delta/users")[0], 200)
+        self.assertEqual(self.c.call("POST", "/api/manage/create", {"clear": True})[0], 200)
+        self.assertIsNone(self.c.call("GET", "/api/manage/create")[1]["job"])
+
+    def test_create_is_for_the_operator_only(self):
+        self.node()
+        anon = Client(self.c.base)
+        self.assertEqual(anon.call("POST", "/api/manage/create", {"server_name": "delta.example.org"})[0], 401)
+        self.assertEqual(anon.call("GET", "/api/manage/create")[0], 401)
+
+    def test_create_says_when_root_never_starts_and_picks_free_ids(self):
+        from panel import create
+        node, _ = self.node()
+        folder = str(node / "create")
+        create.write_request(folder, "delta", "delta.example.org", "operator")
+        f = node / "create/requests/delta.json"
+        f.write_text(json.dumps({**json.loads(f.read_text()), "requested_ts": 1}))
+        self.assertIn("matrix-create", create.job(folder)["error"])
+        self.assertEqual(create.pick_id("chat.example.org", {"chat", "chat-2"}), "chat-3")
+        self.assertEqual(create.pick_id("203.0.113.5:8449", {"main"}), "main-2")
+        self.assertEqual(create.pick_id("4you.example.org", set()), "s-4you")
+        (node / "panel-servers.json").write_text("{half")   # mid-write: nothing changes
+        self.hub.refresh_file()
+        self.assertEqual(self.ids(), ["alpha", "tango"])
+
     def test_add_checks_then_manages_it(self):
         _, me = self.c.call("GET", "/api/me")
         self.assertTrue(me["manage"])
@@ -995,6 +1069,55 @@ class ManageServersTest(unittest.TestCase):
             self.assertIn(word, r["error"], kw)
         self.assertEqual(self.ids(), ["alpha", "tango"])
         self.assertFalse(os.path.exists(os.path.join(self.store_dir, "keys", "delta.token")))
+
+    def test_finds_the_synapse_address(self):
+        from unittest import mock
+
+        from panel import discover
+        delta, alpha = self.fakes["delta"].url, self.fakes["alpha"].url
+        ok = (200, {"versions": ["v1.11"]})
+        users = "/_synapse/admin/v2/users?limit=1"
+
+        def web(pages):
+            return mock.patch.object(discover, "fetch", lambda url: pages.get(url, (0, {})))
+        name, home = "delta.example.org", "https://m.delta.example.org"
+        wk = {f"https://{name}/.well-known/matrix/client": (200, {"m.homeserver": {"base_url": home + "/"}})}
+        # A local Synapse counts only if it says it's that server.
+        self.assertEqual(discover.find(name, local=(alpha, delta)), delta)
+        with web({**wk, home + "/_matrix/client/versions": ok, home + users: (401, {})}):
+            self.assertEqual(discover.find(name), home)
+        with web({f"https://{name}/_matrix/client/versions": ok, f"https://{name}" + users: (401, {})}):
+            self.assertEqual(discover.find(name), f"https://{name}")
+        # Running, but its admin API is closed to the internet; not there at all; a .well-known that isn't https.
+        with web({**wk, home + "/_matrix/client/versions": ok, home + users: (404, {})}):
+            with self.assertRaisesRegex(discover.NotFound, "manage it there"):
+                discover.find(name)
+        for pages in ({}, {f"https://{name}/.well-known/matrix/client": (200, {"m.homeserver": {"base_url": alpha}}),
+                           alpha + "/_matrix/client/versions": ok, alpha + users: (401, {})},
+                      {f"https://{name}/.well-known/matrix/client": (200, {"m.homeserver": "odd"})}):
+            with web(pages), self.assertRaisesRegex(discover.NotFound, "Couldn't find"):
+                discover.find(name)
+
+    def test_add_and_edit_without_an_address(self):
+        from unittest import mock
+
+        from panel import discover
+        real = discover.find
+        with mock.patch.object(discover, "find", lambda n: real(n, local=(self.fakes["alpha"].url, self.fakes["delta"].url))):
+            status, r = self.add_delta(synapse_url="", admin_token="", admin_user="admin", admin_password="correct horse")
+            self.assertEqual(status, 200, r)
+            self.assertEqual(self.hub.panels["delta"].cfg.synapse_url, self.fakes["delta"].url)
+            status, r = self.c.call("POST", "/api/manage/servers/delta", {"server_name": "delta.example.org"})
+            self.assertEqual(status, 200, r)
+            self.assertEqual(self.hub.panels["delta"].cfg.synapse_url, self.fakes["delta"].url)
+            status, r = self.add_delta(id="two", synapse_url="", server_name="tango.example.org")
+            self.assertEqual(status, 409, r)
+        # Not found: refused, and the password went nowhere.
+        with mock.patch.object(discover, "fetch", lambda url: (0, {})), mock.patch.object(Hub, "_key_from_form") as key:
+            status, r = self.add_delta(id="nope", server_name="nope.example.org", synapse_url="", admin_user="admin", admin_password="x")
+            self.assertEqual(status, 400, r)
+            self.assertIn("Synapse address", r["error"])
+            key.assert_not_called()
 
     def test_save_without_check(self):
         status, r = self.add_delta(synapse_url="http://127.0.0.1:1", skip_check=True)
@@ -1104,6 +1227,41 @@ class MxPasswordTest(unittest.TestCase):
         self.assertTrue(opauth.check_password(pw, stored))
         self.assertTrue(self.mx.check_password(pw, opauth.hash_password(pw, n=2 ** 10)))
         self.assertFalse(self.mx.check_password(pw + "x", stored))
+
+    def test_operator_password_shows_the_sign_in(self):
+        import contextlib
+        import io
+        from unittest import mock
+
+        def show():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.mx.operator_password()
+            return out.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(self.mx.os, "chown"):
+            node = Path(tmp)
+            priv = node / "private"
+            for name, path in {"NODE": node, "GROUPS": node / "groups", "NODE_FILE": node / "node.json",
+                               "PANEL_HOST_FILE": node / "panel_host", "OP_DIR": priv / "panel-operator",
+                               "OP_HASH": priv / "panel-operator" / "panel_operator",
+                               "OP_PW": priv / "operator_password"}.items():
+                setattr(self.mx, name, path)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.mx.operator()
+            pw = (priv / "operator_password").read_text().strip()
+            text = show()
+            self.assertIn("ssh -L 8090:localhost:8090", text)
+            self.assertIn("Username: admin\n", text)
+            self.assertEqual([x for x in text.splitlines() if pw in x], [f"Password: {pw}"])   # deploy.sh drops it
+            (node / "panel_host").write_text("panel.example.org\n")
+            self.assertIn("https://panel.example.org\n", show())
+            # Changed in the panel: it says so and how to get back in, and never shows the old one.
+            self.mx.write_hash("admin", opauth.hash_password("another long password", n=2 ** 10))
+            with self.assertRaises(SystemExit) as e:
+                show()
+            self.assertIn("matrix-login new", str(e.exception))
+            self.assertNotIn(pw, str(e.exception))
 
 
 class PublicTest(unittest.TestCase):

@@ -142,7 +142,7 @@ class FakeSynapse:
                 flows.append({"stages": ["m.login.dummy"]})
             return 401, {"session": "s", "flows": flows, "params": {}}
         if path == "/_matrix/key/v2/server":
-            return 200, {"verify_keys": {"ed25519:a_x": {"key": "x"}}, "valid_until_ts": now() + 5 * DAY}
+            return 200, {"server_name": self.server, "verify_keys": {"ed25519:a_x": {"key": "x"}}, "valid_until_ts": now() + 5 * DAY}
         if not who:
             return err(401, "M_UNKNOWN_TOKEN", "Unknown token")
         if path == "/_matrix/client/v3/account/whoami":
